@@ -150,7 +150,7 @@ export const rewriteApi = {
       ...request,
       options: {
         max_iterations: 2,
-        target_ai_probability: 0.3,
+        target_ai_probability: 0.49,
         ...(request.options ?? {}),
       },
     };

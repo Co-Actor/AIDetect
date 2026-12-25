@@ -1,8 +1,9 @@
-"""Layer C: rubric-driven LLM judge via OpenRouter.
+"""Layer C: LLM judge via OpenRouter.
 
-Returns AI-likeness score (0..1) plus per-dimension rubric scores. If the
-OpenRouter key is not configured or the API errors out, the judge degrades
-gracefully to a neutral 0.5 with an explanatory error message.
+Asks one direct question, "who wrote this text?", and returns the answer as an
+AI-likeness score (0..1). A second, cheaper call scores single sentences; those
+scores only drive highlights, never the overall score. Without an
+OpenRouter key the judge returns a neutral 0.5 with an explanatory error message.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ import tenacity
 import yaml
 
 from aidetect.config import Settings
-from aidetect.schemas.detection import LLMJudgeSignal, RubricDimensionScore, SentenceScore
+from aidetect.schemas.detection import LLMJudgeSignal, SentenceScore
 from aidetect.services.signals.statistical import _SENT_SPLIT_RE
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ _NEUTRAL_SCORE = 0.5
 _MAX_SENTENCES = 25
 _MIN_SENT_CHARS = 12
 _MAX_OUTPUT_TOKENS = 4000  # reasoning models also spend this on thinking; 1500 cut the JSON
-_BLEND_WEIGHT_HOLISTIC = 0.5  # final llm_score = blend * holistic + (1-blend) * sentence_mean
+_JUDGE_EFFORT = "low"  # the level the judge prompt was measured at
 
 
 class JudgeUnavailableError(Exception):
@@ -53,50 +54,19 @@ def _truncate(text: str, limit: int = _TRUNCATE_TO) -> str:
     return f"{text[:half]}\n[... truncated {len(text) - 2 * half} chars ...]\n{text[-half:]}"
 
 
-def _build_user_message(text: str, dimensions: list[dict[str, Any]], instructions: str) -> str:
-    rubric_block = "\n".join(
-        f"- {d['id']} (weight {d['weight']}): {d['check']}" for d in dimensions
-    )
-    return (
-        f"{instructions.strip()}\n\n"
-        f"RUBRIC DIMENSIONS:\n{rubric_block}\n\n"
-        f"=== TEXT TO ANALYZE ===\n{_truncate(text)}\n=== END OF TEXT ==="
-    )
-
-
-def _build_json_schema(dimensions: list[dict[str, Any]]) -> dict[str, Any]:
-    # NOTE: Bedrock-routed providers reject `minimum/maximum` on number fields.
-    # We clamp post-parse in `_aggregate` instead.
-    dim_props = {
-        d["id"]: {
-            "type": "object",
-            "properties": {
-                "score": {"type": "number"},
-                "evidence": {"type": "string"},
-            },
-            "required": ["score", "evidence"],
-            "additionalProperties": False,
-        }
-        for d in dimensions
-    }
-    return {
-        "name": "ai_detection_rubric",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "scores": {
-                    "type": "object",
-                    "properties": dim_props,
-                    "required": [d["id"] for d in dimensions],
-                    "additionalProperties": False,
-                },
-                "summary": {"type": "string"},
-            },
-            "required": ["scores", "summary"],
-            "additionalProperties": False,
+_JUDGE_SCHEMA: dict[str, Any] = {
+    "name": "authorship_verdict",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "ai_probability": {"type": "integer"},
+            "reason": {"type": "string"},
         },
-    }
+        "required": ["ai_probability", "reason"],
+        "additionalProperties": False,
+    },
+}
 
 
 def _parse_content(content: str) -> dict[str, Any]:
@@ -122,11 +92,16 @@ def _parse_content(content: str) -> dict[str, Any]:
     reraise=True,
 )
 async def _call_openrouter(
-    settings: Settings, model: str, system_prompt: str, user_prompt: str, schema: dict[str, Any]
+    settings: Settings,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    schema: dict[str, Any],
+    *,
+    effort: str | None = None,
 ) -> dict[str, Any]:
-    body = {
+    body: dict[str, Any] = {
         "model": model,
-        "temperature": 0.0,
         "max_tokens": _MAX_OUTPUT_TOKENS,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -134,6 +109,11 @@ async def _call_openrouter(
         ],
         "response_format": {"type": "json_schema", "json_schema": schema},
     }
+    # Current reasoning models reject a custom temperature; effort is their control.
+    if effort is None:
+        body["temperature"] = 0.0
+    else:
+        body["reasoning"] = {"effort": effort}
     headers = {
         "Authorization": f"Bearer {settings.openrouter_api_key}",
         "Content-Type": "application/json",
@@ -150,31 +130,15 @@ async def _call_openrouter(
         return resp.json()
 
 
-def _aggregate(
-    parsed: dict[str, Any], dimensions: list[dict[str, Any]]
-) -> tuple[float, dict[str, RubricDimensionScore]]:
-    scores_in = parsed.get("scores")
-    if not isinstance(scores_in, dict):
-        scores_in = {}
-    weights = {d["id"]: float(d["weight"]) for d in dimensions}
-    total_w = 0.0
-    weighted = 0.0
-    rubric: dict[str, RubricDimensionScore] = {}
-    for d_id, w in weights.items():
-        item = scores_in.get(d_id)
-        if not isinstance(item, dict):
-            continue
-        try:
-            s = float(item.get("score"))
-        except (TypeError, ValueError):
-            continue
-        s = max(0.0, min(1.0, s))
-        rubric[d_id] = RubricDimensionScore(score=s, evidence=item.get("evidence"))
-        weighted += s * w
-        total_w += w
-    human_score = weighted / total_w if total_w > 0 else _NEUTRAL_SCORE
-    ai_score = max(0.0, min(1.0, 1.0 - human_score))
-    return ai_score, rubric
+def _ai_probability(parsed: dict[str, Any]) -> float | None:
+    """The 0..100 integer from the reply as 0..1, or None when it is unusable.
+
+    Anything but an integer is refused: 0.87 could mean 87% or 0.87%.
+    """
+    value = parsed.get("ai_probability")
+    if type(value) is not int or not 0 <= value <= 100:
+        return None
+    return value / 100
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -250,7 +214,7 @@ def _aggregate_sentence_scores(
         item = by_idx.get(i)
         if item is None:
             continue
-        # Convert human-likeness 0..1 to AI-likeness for downstream blending.
+        # The prompt asks for human-likeness; everything downstream uses AI-likeness.
         ai = max(0.0, min(1.0, 1.0 - item["score"]))
         out.append(
             SentenceScore(
@@ -275,17 +239,14 @@ def _aggregate_sentence_scores(
 
 async def _run_holistic(
     settings: Settings, text: str, mode: str, trace: Any | None = None
-) -> tuple[float, dict[str, RubricDimensionScore], str | None, str | None, dict[str, int] | None]:
+) -> tuple[float, str | None, str | None, dict[str, int] | None]:
     model = settings.model_for_mode(mode)
     prompts = _load_prompts(settings.rubric_version)
-    system_prompt = (prompts.get("system") or "").strip()
-    dimensions = list(prompts.get("rubric_dimensions") or [])
-    instructions = (prompts.get("instructions") or "").strip()
-    if not system_prompt or not dimensions or not instructions:
-        return _NEUTRAL_SCORE, {}, None, "rubric/v*/prompts.yaml incomplete (holistic)", None
+    system_prompt = (prompts.get("judge") or "").strip()
+    if not system_prompt:
+        return _NEUTRAL_SCORE, None, "judge prompt missing", None
 
-    user_prompt = _build_user_message(text, dimensions, instructions)
-    schema = _build_json_schema(dimensions)
+    user_prompt = f"<text>\n{_truncate(text)}\n</text>"
 
     # Open a Langfuse generation for this OpenRouter call so the
     # provider, prompt, output and token usage show up under the
@@ -304,35 +265,39 @@ async def _run_holistic(
             generation = None
 
     try:
-        raw = await _call_openrouter(settings, model, system_prompt, user_prompt, schema)
+        raw = await _call_openrouter(
+            settings, model, system_prompt, user_prompt, _JUDGE_SCHEMA, effort=_JUDGE_EFFORT
+        )
     except httpx.HTTPStatusError as exc:
         logger.warning(
             "[llm_judge:holistic] HTTP %s: %s", exc.response.status_code, exc.response.text[:300]
         )
         _end_generation(generation, output=None, level="ERROR",
                         status_message=f"HTTP {exc.response.status_code}")
-        return _NEUTRAL_SCORE, {}, None, f"OpenRouter HTTP {exc.response.status_code}", None
+        return _NEUTRAL_SCORE, None, f"OpenRouter HTTP {exc.response.status_code}", None
     except (httpx.HTTPError, json.JSONDecodeError) as exc:
         logger.warning("[llm_judge:holistic] %s", exc)
         _end_generation(generation, output=None, level="ERROR",
                         status_message=exc.__class__.__name__)
-        return _NEUTRAL_SCORE, {}, None, f"network: {exc.__class__.__name__}", None
+        return _NEUTRAL_SCORE, None, f"network: {exc.__class__.__name__}", None
     try:
         content = raw["choices"][0]["message"]["content"]
         parsed = _parse_content(content)
     except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
         _end_generation(generation, output=None, level="ERROR",
                         status_message=f"unparsable: {exc.__class__.__name__}")
-        return _NEUTRAL_SCORE, {}, None, f"unparsable: {exc.__class__.__name__}", None
+        return _NEUTRAL_SCORE, None, f"unparsable: {exc.__class__.__name__}", None
 
-    ai_score, rubric = _aggregate(parsed, dimensions)
-    if not rubric:
-        _end_generation(generation, output=parsed, level="WARNING", status_message="empty rubric")
-        return _NEUTRAL_SCORE, {}, None, "empty rubric", None
-    summary = parsed.get("summary") if isinstance(parsed.get("summary"), str) else None
+    ai_score = _ai_probability(parsed)
+    if ai_score is None:
+        _end_generation(
+            generation, output=parsed, level="WARNING", status_message="no ai_probability"
+        )
+        return _NEUTRAL_SCORE, None, "no ai_probability", None
+    summary = parsed.get("reason") if isinstance(parsed.get("reason"), str) else None
     usage = _extract_usage(raw.get("usage"))
     _end_generation(generation, output=parsed, usage=usage)
-    return ai_score, rubric, summary, None, usage
+    return ai_score, summary, None, usage
 
 
 def _extract_usage(raw: Any) -> dict[str, int] | None:
@@ -385,7 +350,7 @@ async def _run_sentence(
 ) -> tuple[
     list[SentenceScore] | None, dict[str, float] | None, str | None, dict[str, int] | None
 ]:
-    model = settings.model_for_mode(mode)
+    model = settings.llm_sentence_model
     prompts = _load_prompts(settings.rubric_version)
     sect = prompts.get("sentence_judge") or {}
     system_prompt = (sect.get("system") or "").strip()
@@ -470,7 +435,7 @@ async def compute_llm_judge(
     if mode == "fast":
         try:
             async with asyncio.timeout(_DEADLINE_SEC):
-                ai_score, rubric, summary, error, usage = await _run_holistic(
+                ai_score, summary, error, usage = await _run_holistic(
                     settings, text, mode, trace=trace
                 )
         except TimeoutError as exc:
@@ -481,7 +446,6 @@ async def compute_llm_judge(
             score=round(ai_score, 4),
             model=model,
             summary=summary,
-            rubric_scores=rubric or None,
             usage=usage,
         )
 
@@ -494,17 +458,10 @@ async def compute_llm_judge(
     except TimeoutError as exc:
         raise JudgeUnavailableError("timed out") from exc
 
-    ai_score, rubric, summary, h_error, h_usage = holistic_result
+    ai_score, summary, h_error, h_usage = holistic_result
     sentence_scores, aggregate, s_error, s_usage = sentence_result
     if h_error:
         raise JudgeUnavailableError(h_error)
-
-    blended = ai_score
-    if aggregate is not None:
-        # Use median of sentence scores — robust to a single outlier sentence
-        # (e.g. a satirical one-liner that the model over-flags as AI).
-        sent_centre = aggregate.get("median", aggregate["mean"])
-        blended = _BLEND_WEIGHT_HOLISTIC * ai_score + (1.0 - _BLEND_WEIGHT_HOLISTIC) * sent_centre
 
     combined_usage: dict[str, int] | None = None
     for u in (h_usage, s_usage):
@@ -517,10 +474,9 @@ async def compute_llm_judge(
                 combined_usage[k] = combined_usage.get(k, 0) + v
 
     return LLMJudgeSignal(
-        score=round(max(0.0, min(1.0, blended)), 4),
+        score=round(ai_score, 4),
         model=model,
         summary=summary,
-        rubric_scores=rubric or None,
         error=s_error,
         sentence_scores=sentence_scores,
         sentence_aggregate=aggregate,

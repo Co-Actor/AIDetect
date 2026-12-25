@@ -101,7 +101,7 @@ async function handleShare() {
 const rewriteMode = ref<Mode>('balanced');
 const voice = ref<VoicePreset | null>(null);
 const customVoice = ref('');
-const targetAi = ref(0.3);
+const targetAi = ref(0.49);
 const maxIterations = ref(2);
 
 const voiceOptions = [
@@ -356,7 +356,7 @@ watch(text, (next) => {
 
               <!-- Rewrite CTA (kept here because it needs jumpToRewriter) -->
               <q-btn
-                v-if="detectStore.result.result.ai_probability >= 0.3"
+                v-if="detectStore.result.result.ai_probability >= 0.5"
                 flat
                 no-caps
                 icon-right="arrow_forward"
@@ -429,7 +429,7 @@ watch(text, (next) => {
                     <q-input
                       v-model.number="targetAi"
                       type="number"
-                      step="0.05"
+                      step="0.01"
                       min="0.05"
                       max="0.5"
                       outlined

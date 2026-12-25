@@ -54,7 +54,6 @@ logger = logging.getLogger(__name__)
 _PROMPTS_PATH_TPL = Path(__file__).resolve().parents[1] / "rubric" / "{ver}" / "prompts.yaml"
 _REWRITE_TIMEOUT = 45.0
 _DEADLINE_SEC = 80.0  # whole rewrite, checks included; the UI gives up after 90 s
-_TOP_N_SENTENCES = 6
 
 
 def _load_rewrite_prompts(version: str) -> dict[str, Any]:
@@ -72,11 +71,13 @@ def _rewrite_schema() -> dict[str, Any]:
         "schema": {
             "type": "object",
             "properties": {
+                # Generated in this order: the text is written from the notes.
+                "notes": {"type": "array", "items": {"type": "string"}},
                 "rewritten_text": {"type": "string"},
                 "changes": {"type": "array", "items": {"type": "string"}},
                 "preserved": {"type": "string"},
             },
-            "required": ["rewritten_text", "changes", "preserved"],
+            "required": ["notes", "rewritten_text", "changes", "preserved"],
             "additionalProperties": False,
         },
     }
@@ -109,40 +110,6 @@ def _restore_placeholders(text: str, saved: list[tuple[str, str]]) -> str:
     return out
 
 
-def _select_top_sentences(detection: DetectionResponse, n: int) -> list[dict[str, Any]]:
-    signals = detection.signals
-    if signals is None or signals.llm_judge is None or signals.llm_judge.sentence_scores is None:
-        return []
-    scored = list(signals.llm_judge.sentence_scores)
-    scored.sort(key=lambda s: -s.score)
-    out: list[dict[str, Any]] = []
-    for s in scored[:n]:
-        out.append({"text": s.text, "ai_score": s.score, "reason": s.reason or ""})
-    return out
-
-
-def _select_matched_phrases(detection: DetectionResponse) -> list[dict[str, str]]:
-    signals = detection.signals
-    if signals is None or signals.patterns is None:
-        return []
-    seen: set[str] = set()
-    out: list[dict[str, str]] = []
-    for m in signals.patterns.matches:
-        key = f"{m.category}:{m.name}"
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(
-            {
-                "category": m.category,
-                "phrase": m.name,
-                "suggestion": m.suggestion or "",
-                "severity": m.severity,
-            }
-        )
-    return out
-
-
 def _build_user_prompt(
     text_with_placeholders: str,
     detection: DetectionResponse,
@@ -150,41 +117,17 @@ def _build_user_prompt(
     preserve_note: str,
     custom_voice: str | None,
 ) -> str:
-    matches = _select_matched_phrases(detection)
-    sentences = _select_top_sentences(detection, _TOP_N_SENTENCES)
-
-    bullet_phrases = (
-        "\n".join(
-            f"  - \"{m['phrase']}\" ({m['category']}, {m['severity']}) → {m['suggestion']}"
-            for m in matches
-        )
-        or "  (no banned phrases matched — focus on tone and structure)"
-    )
-
-    bullet_sentences = (
-        "\n".join(
-            f"  - [score {s['ai_score']:.2f}] \"{s['text']}\"\n    reason: {s['reason']}"
-            for s in sentences
-        )
-        or "  (no specific sentences flagged)"
-    )
-
-    cur_ai = detection.result.ai_probability
-    voice_section = voice_block or "Generic human writing voice."
+    judge = detection.signals.llm_judge if detection.signals else None
+    parts = [
+        f"The reader's reason: {(judge and judge.summary) or 'not given'}",
+        f"Keep unchanged: {preserve_note}",
+    ]
+    if voice_block:
+        parts.append(f"Target voice:\n{voice_block.strip()}")
     if custom_voice:
-        voice_section = f"{voice_section}\n\nExtra author guidance:\n{custom_voice.strip()}"
-
-    return (
-        f"Current AI-probability: {cur_ai:.2f}\n\n"
-        f"PRESERVE VERBATIM: {preserve_note}\n"
-        f"Code blocks, inline code, and URLs have been replaced by tokens of the form\n"
-        f"`__AIDETECT_CODE_N__`, `__AIDETECT_INLINE_N__`, `__AIDETECT_URL_N__`.\n"
-        f"Keep those tokens unchanged in your output — they will be restored after.\n\n"
-        f"TARGET VOICE:\n{voice_section}\n\n"
-        f"BANNED PHRASES TO REMOVE / REPLACE:\n{bullet_phrases}\n\n"
-        f"AI-LIKE SENTENCES TO REWRITE:\n{bullet_sentences}\n\n"
-        f"=== ORIGINAL TEXT ===\n{text_with_placeholders}\n=== END ==="
-    )
+        parts.append(f"Guidance from the author:\n{custom_voice.strip()}")
+    parts.append(f"=== SOURCE ===\n{text_with_placeholders}\n=== END ===")
+    return "\n\n".join(parts)
 
 
 @tenacity.retry(

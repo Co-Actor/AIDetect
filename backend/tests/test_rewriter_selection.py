@@ -9,13 +9,12 @@ import httpx
 import pytest
 
 from aidetect import config as cfg
+from aidetect.schemas.rewrite import RewriteOptions
 from aidetect.services import rewriter as rewriter_module
+from aidetect.services.aggregator import _verdict_for
 from aidetect.services.signals import llm_judge as llm_judge_module
 
 _ORIGINAL = "ORIGINAL text about how the team handles long releases."
-_DIMENSIONS = (
-    "opening", "closing", "phrases", "structures", "specificity", "voice", "formatting", "tone",
-)
 
 
 @pytest.fixture
@@ -23,29 +22,28 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
     """Run /v1/rewrite where each text's AI-likeness is looked up by its first word."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     cfg.get_settings.cache_clear()
-    seen: dict[str, list[str]] = {"judge": [], "rewriter": []}
+    seen: dict[str, list[str]] = {"judge": [], "rewriter": [], "prompts": []}
 
     async def _run(
         ai_by_text: dict[str, float | None],
         drafts: list[str | None],
         status: int = 201,
+        custom_voice_instructions: str | None = None,
         **options,
     ):
-        async def fake_judge(settings, model, system_prompt, user_prompt, schema):
+        async def fake_judge(settings, model, system_prompt, user_prompt, schema, *, effort=None):
             seen["judge"].append(model)
-            ai = next(v for k, v in ai_by_text.items() if k in user_prompt)
+            word, ai = next((k, v) for k, v in ai_by_text.items() if k in user_prompt)
             if ai is None:
                 raise httpx.ConnectError("judge down")
-            payload = {
-                "scores": {d: {"score": 1.0 - ai, "evidence": ""} for d in _DIMENSIONS},
-                "summary": "",
-            }
+            payload = {"ai_probability": round(ai * 100), "reason": f"reason about {word}"}
             return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
         queue = list(drafts)
 
         async def fake_rewriter(settings, model, system_prompt, user_prompt):
             seen["rewriter"].append(model)
+            seen["prompts"].append(user_prompt)
             draft = queue.pop(0)
             if draft == "HANG":
                 await asyncio.sleep(30)
@@ -66,6 +64,7 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
                 "text": _ORIGINAL,
                 "mode": "fast",
                 "options": {"target_ai_probability": 0.0, **options},
+                "custom_voice_instructions": custom_voice_instructions,
             },
         )
         assert resp.status_code == status, resp.text
@@ -95,6 +94,45 @@ async def test_later_rewrite_wins_when_it_scores_better(run_rewrite) -> None:
     )
     assert body["rewritten_text"].startswith("SECOND")
     assert body["changes"] == ["made FIRST", "made SECOND"]
+
+
+@pytest.mark.asyncio
+async def test_each_round_gets_the_judge_reason_for_the_current_text(run_rewrite) -> None:
+    _, seen = await run_rewrite(
+        {"ORIGINAL": 0.9, "FIRST": 0.8, "SECOND": 0.1},
+        ["FIRST draft of the post.", "SECOND draft of the post."],
+    )
+    first, second = seen["prompts"]
+    assert "reason about ORIGINAL" in first and _ORIGINAL in first
+    assert "reason about FIRST" in second and "FIRST draft of the post." in second
+    assert "voice" not in first.lower()  # nothing was asked, so nothing is invented
+
+
+@pytest.mark.asyncio
+async def test_voice_and_author_guidance_reach_the_rewriter(run_rewrite) -> None:
+    _, seen = await run_rewrite(
+        {"ORIGINAL": 0.9, "FIRST": 0.1},
+        ["FIRST draft of the post."],
+        custom_voice_instructions="I never use exclamation marks.",
+        voice="business_minus_buzzwords",
+        max_iterations=1,
+    )
+    assert "Professional but specific." in seen["prompts"][0]
+    assert "I never use exclamation marks." in seen["prompts"][0]
+
+
+def test_rewriter_writes_notes_before_the_text() -> None:
+    """Properties are generated in order: the text must come from the notes, not vice versa."""
+    schema = rewriter_module._rewrite_schema()["schema"]
+    assert list(schema["properties"])[:2] == ["notes", "rewritten_text"]
+    assert set(schema["required"]) == set(schema["properties"])
+
+
+def test_default_target_matches_the_verdict() -> None:
+    """Reaching the default goal and being called human must mean the same thing."""
+    target = RewriteOptions().target_ai_probability
+    assert _verdict_for(target) == "likely_human"
+    assert _verdict_for(target + 0.01) == "uncertain"
 
 
 @pytest.mark.asyncio
@@ -201,12 +239,11 @@ async def test_rechecking_a_rewrite_still_returns_highlights(
     resp = await client.post(
         "/v1/detections",
         headers=auth_headers,
-        json={"text": draft, "mode": "fast", "options": {"include_rubric_scores": True}},
+        json={"text": draft, "mode": "fast"},
     )
     body = resp.json()
     assert body["metadata"]["cached"] is True
     assert body["evidence"]["spans"]
-    assert body["rubric_scores"]
 
 
 @pytest.mark.asyncio
@@ -218,8 +255,8 @@ async def test_language_reaches_every_check(client, auth_headers, monkeypatch) -
         seen.append(req.language)
         return await original_run(self, req, idempotency_key)
 
-    async def fake_judge(settings, model, system_prompt, user_prompt, schema):
-        payload = {"scores": {d: {"score": 0.1, "evidence": ""} for d in _DIMENSIONS}, "summary": ""}
+    async def fake_judge(settings, model, system_prompt, user_prompt, schema, *, effort=None):
+        payload = {"ai_probability": 90, "reason": ""}
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
     async def fake_rewriter(settings, model, system_prompt, user_prompt):

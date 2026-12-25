@@ -23,15 +23,13 @@ def _settings(**overrides: Any) -> Settings:
         redis_url=None,
         openrouter_api_key=None,
         openrouter_base_url="https://openrouter.ai/api/v1",
-        llm_judge_model_fast="anthropic/claude-haiku-4-5",
-        llm_judge_model_balanced="anthropic/claude-haiku-4-5",
-        llm_judge_model_thorough="anthropic/claude-sonnet-4-6",
+        llm_judge_model_fast="vendor/judge",
+        llm_judge_model_balanced="vendor/judge",
+        llm_judge_model_thorough="vendor/judge",
+        llm_sentence_model="vendor/sentences",
         llm_judge_timeout_sec=20.0,
         max_text_length=100_000,
         default_mode="balanced",
-        agg_weight_statistical=0.25,
-        agg_weight_patterns=0.35,
-        agg_weight_llm_judge=0.40,
         rubric_version="v1",
         model_version="aidetect-0.1.0",
         cache_ttl_result=604800,
@@ -52,49 +50,29 @@ async def test_disabled_when_no_key() -> None:
 
 
 @pytest.mark.asyncio
-async def test_calls_openrouter_and_aggregates(monkeypatch) -> None:
+async def test_asks_who_wrote_the_text(monkeypatch) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_call(settings, model, system_prompt, user_prompt, schema):
-        captured["model"] = model
-        captured["schema_keys"] = list(schema["schema"]["properties"]["scores"]["properties"])
-        return {
-            "choices": [
-                {
-                    "message": {
-                        "content": json.dumps(
-                            {
-                                "scores": {
-                                    "opening": {"score": 0.1, "evidence": "Mirror opener."},
-                                    "closing": {"score": 0.2, "evidence": "Bookend summary."},
-                                    "phrases": {"score": 0.0, "evidence": "Banned cliches."},
-                                    "structures": {"score": 0.3, "evidence": "Three-point sermon."},
-                                    "specificity": {"score": 0.2, "evidence": "Vague."},
-                                    "voice": {"score": 0.4, "evidence": "Robotic."},
-                                    "formatting": {"score": 0.5, "evidence": "Mixed."},
-                                    "tone": {"score": 0.4, "evidence": "Inspirational close."},
-                                },
-                                "summary": "Strong AI tells on opener and phrases.",
-                            }
-                        )
-                    }
-                }
-            ]
-        }
+    async def fake_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
+        captured.update(
+            model=model, system=system_prompt, user=user_prompt, schema=schema, effort=effort
+        )
+        return _reply(json.dumps({"ai_probability": 87, "reason": "Staged anecdote."}))
 
     monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
+    sig = await compute_llm_judge(
+        "Some test text", mode="fast", settings=_settings(openrouter_api_key="test-key")
+    )
 
-    settings = _settings(openrouter_api_key="test-key")
-    sig = await compute_llm_judge("Some test text", mode="fast", settings=settings)
-
-    assert captured["model"] == settings.llm_judge_model_fast
-    assert "opening" in captured["schema_keys"]
+    assert captured["model"] == "vendor/judge"
+    assert captured["effort"] == "low"
+    assert "Judge authorship, not quality." in captured["system"]
+    assert captured["user"] == "<text>\nSome test text\n</text>"
+    assert captured["schema"]["schema"]["required"] == ["ai_probability", "reason"]
+    assert sig.score == pytest.approx(0.87)
+    assert sig.summary == "Staged anecdote."
     assert sig.error is None
-    assert sig.score > 0.6  # human_score < 0.4 → ai_score > 0.6
-    assert sig.summary == "Strong AI tells on opener and phrases."
-    assert sig.rubric_scores is not None
-    assert "opening" in sig.rubric_scores
-    assert sig.rubric_scores["opening"].score == 0.1
+    assert sig.rubric_scores is None
 
 
 @pytest.mark.asyncio
@@ -111,64 +89,8 @@ async def test_handles_http_error(monkeypatch) -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_sentence_level_blends_with_holistic(monkeypatch) -> None:
-    holistic_payload = {
-        "scores": {
-            "opening": {"score": 0.9, "evidence": "Specific scene."},
-            "closing": {"score": 0.9, "evidence": "Forward."},
-            "phrases": {"score": 0.95, "evidence": "No cliches."},
-            "structures": {"score": 0.85, "evidence": "Varied."},
-            "specificity": {"score": 0.9, "evidence": "Concrete."},
-            "voice": {"score": 0.85, "evidence": "Conversational."},
-            "formatting": {"score": 0.95, "evidence": "Clean."},
-            "tone": {"score": 0.9, "evidence": "Direct."},
-        },
-        "summary": "Reads human.",
-    }
-    sentence_payload = {
-        "sentences": [
-            {"i": 1, "score": 0.1, "reason": "AI cliche"},
-            {"i": 2, "score": 0.1, "reason": "AI signposting"},
-            {"i": 3, "score": 0.2, "reason": "AI list pattern"},
-            {"i": 4, "score": 0.1, "reason": "Bookend close"},
-        ],
-    }
-    call_count = {"n": 0}
-
-    async def fake_call(settings, model, system_prompt, user_prompt, schema):
-        call_count["n"] += 1
-        # First call is holistic, second is sentence-level (per orchestrator order).
-        payload = holistic_payload if call_count["n"] == 1 else sentence_payload
-        return {
-            "choices": [{"message": {"content": json.dumps(payload)}}],
-            "usage": {"prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700},
-        }
-
-    monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
-
-    text = (
-        "Wrap it in @media (prefers-color-scheme: dark) and the browser handles the rest. "
-        "Here's how it works: a single CSS line, applied uniformly. "
-        "The result is fewer assets, faster pages, and zero designer churn. "
-        "Do you reach for CSS filters for practical stuff like this?"
-    )
-    sig = await compute_llm_judge(text, mode="balanced", settings=_settings(openrouter_api_key="k"))
-
-    assert sig.error is None
-    assert sig.sentence_scores is not None and len(sig.sentence_scores) == 4
-    assert sig.sentence_aggregate is not None
-    assert sig.sentence_aggregate["mean"] > 0.7  # 1 - mean(human_scores)
-    # Holistic AI 0.10, sentence mean ≈ 0.875, blend ≈ 0.49
-    assert 0.4 < sig.score < 0.6
-    assert sig.usage and sig.usage["total_tokens"] == 1400  # 700 × 2 calls
-
-
 _THREE_SENTENCES = (
     "One plain sentence here. Another plain sentence here. A third plain sentence here."
-)
-_DIMENSIONS = (
-    "opening", "closing", "phrases", "structures", "specificity", "voice", "formatting", "tone",
 )
 
 
@@ -177,14 +99,13 @@ def _reply(content: Any) -> dict[str, Any]:
 
 
 def _holistic(ai: float) -> str:
-    scores = {d: {"score": 1.0 - ai, "evidence": ""} for d in _DIMENSIONS}
-    return json.dumps({"scores": scores, "summary": "ok"})
+    return json.dumps({"ai_probability": round(ai * 100), "reason": "ok"})
 
 
 def _patch_judges(monkeypatch, *, holistic: Any, sentence: Any) -> None:
     """Route each judge call to a canned reply; an exception instance is raised."""
 
-    async def fake_call(settings, model, system_prompt, user_prompt, schema):
+    async def fake_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
         reply = sentence if "SENTENCES" in user_prompt else holistic
         if isinstance(reply, Exception):
             raise reply
@@ -197,7 +118,11 @@ def _patch_judges(monkeypatch, *, holistic: Any, sentence: Any) -> None:
 @pytest.mark.parametrize("mode", ["fast", "balanced"])
 @pytest.mark.parametrize(
     "content",
-    [None, "", "not json at all", "null", "[]", "{}", '{"scores": {}}', '{"scores": "high"}'],
+    [None, "", "not json at all", "null", "[]", "{}"]
+    + [
+        json.dumps({"ai_probability": value, "reason": "ok"})
+        for value in (None, "high", True, 101, -1, 0.87)
+    ],
 )
 async def test_unusable_holistic_reply_is_not_a_score(monkeypatch, mode, content) -> None:
     complete = json.dumps({"sentences": [{"i": i, "score": 0.9, "reason": ""} for i in (1, 2, 3)]})
@@ -206,6 +131,30 @@ async def test_unusable_holistic_reply_is_not_a_score(monkeypatch, mode, content
         await compute_llm_judge(
             _THREE_SENTENCES, mode=mode, settings=_settings(openrouter_api_key="k")
         )
+
+
+@pytest.mark.asyncio
+async def test_sentences_are_highlights_and_do_not_move_the_score(monkeypatch) -> None:
+    models: dict[str, str] = {}
+    sentences = {"sentences": [{"i": i, "score": 0.0, "reason": "cliche"} for i in (1, 2, 3)]}
+
+    async def fake_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
+        is_sentence = "SENTENCES" in user_prompt
+        models["sentence" if is_sentence else "holistic"] = model
+        return {
+            **_reply(json.dumps(sentences) if is_sentence else _holistic(0.1)),
+            "usage": {"prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700},
+        }
+
+    monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
+    sig = await compute_llm_judge(
+        _THREE_SENTENCES, mode="balanced", settings=_settings(openrouter_api_key="k")
+    )
+    assert sig.score == pytest.approx(0.1)
+    assert [s.score for s in sig.sentence_scores or []] == [1.0, 1.0, 1.0]
+    assert models == {"holistic": "vendor/judge", "sentence": "vendor/sentences"}
+    assert sig.model == "vendor/judge"
+    assert sig.usage and sig.usage["total_tokens"] == 1400  # both calls are counted
 
 
 @pytest.mark.asyncio
@@ -279,6 +228,19 @@ async def test_judge_request_limits(monkeypatch) -> None:
     await llm_judge_module._call_openrouter(settings, "m", "s", "u", {})
     assert sent["max_tokens"] >= 4000
     assert sent["timeout"] == 7.0
+    assert sent["temperature"] == 0.0
+    assert "reasoning" not in sent
+
+
+@pytest.mark.asyncio
+async def test_effort_replaces_temperature(monkeypatch) -> None:
+    """Reasoning models reject a custom temperature; effort is their control."""
+    sent = _patch_post(monkeypatch, "{}")
+    await llm_judge_module._call_openrouter(
+        _settings(openrouter_api_key="k"), "m", "s", "u", {}, effort="low"
+    )
+    assert sent["reasoning"] == {"effort": "low"}
+    assert "temperature" not in sent
 
 
 @pytest.mark.asyncio

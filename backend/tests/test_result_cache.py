@@ -17,10 +17,6 @@ _LONG_TEXT = (
 _SHORT_TEXT = "We moved the build to a bigger runner last week."
 _INTERNAL = {"X-API-Key": "test-token-12345"}
 
-_DIMENSIONS = (
-    "opening", "closing", "phrases", "structures", "specificity", "voice", "formatting", "tone",
-)
-
 
 class _FakeJudge:
     """Scores everything as human; raises 503 for the call kinds listed in `down`."""
@@ -29,7 +25,7 @@ class _FakeJudge:
         self.calls = 0
         self.down: set[str] = set()
 
-    async def __call__(self, settings, model, system_prompt, user_prompt, schema):
+    async def __call__(self, settings, model, system_prompt, user_prompt, schema, *, effort=None):
         self.calls += 1
         kind = "sentence" if "SENTENCES" in user_prompt else "holistic"
         if kind in self.down:
@@ -42,10 +38,7 @@ class _FakeJudge:
                 "sentences": [{"i": i, "score": 0.9, "reason": "plain"} for i in (1, 2, 3)]
             }
         else:
-            payload = {
-                "scores": {d: {"score": 0.9, "evidence": ""} for d in _DIMENSIONS},
-                "summary": "reads human",
-            }
+            payload = {"ai_probability": 10, "reason": "reads human"}
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
 
@@ -174,8 +167,8 @@ async def test_language_changes_the_result_so_it_is_part_of_the_key(
 
 # ── Options are a view on one cached result ─────────────────────────
 
-_FULL = {"include_signals": True, "include_evidence": True, "include_rubric_scores": True}
-_BARE = {"include_signals": False, "include_evidence": False, "include_rubric_scores": False}
+_FULL = {"include_signals": True, "include_evidence": True}
+_BARE = {"include_signals": False, "include_evidence": False}
 
 
 @pytest.mark.asyncio
@@ -187,6 +180,6 @@ async def test_options_do_not_leak_between_requests(
     text = "Let's dive into this game-changer. " + _LONG_TEXT.split(". ")[0] + ". Then we left it."
     for options in order:
         body = await _detect(client, {**auth_headers, **extra}, text, options=options)
-        for key in ("signals", "evidence", "rubric_scores"):
+        for key in ("signals", "evidence"):
             assert (body[key] is not None) is options["include_signals"], key
     assert judge.calls == 2  # one holistic + one per-sentence call for both requests

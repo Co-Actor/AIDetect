@@ -4,9 +4,15 @@ Pipeline:
   1. Load human + ai parquets, dedupe by text_hash.
   2. Run each sample through the live detector (POST /v1/detections) to get
      (statistical, patterns, llm_judge) sub-scores.
-  3. Compare default ENV weights vs a logistic-regression fit
-     (5-fold cross-validated) on the same features.
-  4. Write models/aggregator_v1.json with the learned coefficients + metrics.
+  3. Compare judge-only, the former linear weights and a logistic-regression fit on the
+     same sub-scores. Rows with split='test' never take part in fitting or in
+     choosing a cut-off; they only get the final numbers.
+  4. Write models/aggregator_v1.json with the learned coefficients + metrics. It is
+     written switched off: set `use_logistic` to true only if the fit beats
+     judge_only on the test rows.
+
+Optional dataset columns: `split` ('train' / 'test'), `group` (rows about the same
+topic, kept in one fold) and `weight`.
 
 Usage:
     uv run python scripts/calibrate.py
@@ -25,17 +31,18 @@ from typing import Any
 import httpx
 import numpy as np
 import polars as pl
-from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    f1_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-)
-from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedGroupKFold
 
-DEFAULT_W = {"statistical": 0.25, "patterns": 0.35, "llm_judge": 0.40}
+FEATURES = ["statistical", "patterns", "llm_judge"]
+LINEAR_W = [0.25, 0.35, 0.40]  # weights used before the judge alone decided; a baseline
+JUDGE_ONLY_W = [0.0, 0.0, 1.0]
+
+# C=0.3: stronger L2 regularization keeps coefficients modest, so a mid-range layer
+# score cannot single-handedly decide the outcome.
+LR_KWARGS = {"C": 0.3, "class_weight": "balanced", "max_iter": 1000}
+MAX_FALSE_POSITIVE_RATE = 0.05
 
 
 def _load_dataset(human_paths: list[Path], ai_paths: list[Path]) -> pl.DataFrame:
@@ -76,11 +83,12 @@ async def _detect_one(
         llm = (sig.get("llm_judge") or {}).get("score")
         if stat is None or pat is None or llm is None:
             return None
+        if (sig.get("llm_judge") or {}).get("error"):
+            return None  # only half of the judge answered, so the score is on another scale
         return {
             "statistical": float(stat),
             "patterns": float(pat),
             "llm_judge": float(llm),
-            "default_ai_prob": float(r["result"]["ai_probability"]),
         }
     except Exception as exc:
         print(f"  ! detect failed: {type(exc).__name__}: {str(exc)[:100]}", file=sys.stderr)
@@ -106,6 +114,9 @@ async def _run_detections(
                     "label": item["label"],
                     "language": item.get("language"),
                     "source": item.get("source"),
+                    "weight": item.get("weight"),
+                    "split": item.get("split"),
+                    "group": item.get("group"),
                     **features,
                 }
             )
@@ -115,7 +126,7 @@ async def _run_detections(
     items = df.to_dicts()
     async with httpx.AsyncClient(timeout=60.0) as client:
         await asyncio.gather(*(worker(client, i, item) for i, item in enumerate(items)))
-    return pl.DataFrame(rows)
+    return pl.DataFrame(rows, infer_schema_length=None)
 
 
 def _ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
@@ -134,22 +145,69 @@ def _ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
     return float(ece)
 
 
-def _metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> dict[str, float]:
-    y_pred = (y_prob >= threshold).astype(int)
+def _print_metrics(label: str, m: dict[str, float]) -> None:
+    print(
+        f"  {label:22s} AUROC={m['auroc']:.3f}  ECE={m['ece']:.3f}  "
+        f"cut={m['cut']:.2f}: catches {m['recall']:.0%} of AI, "
+        f"flags {m['false_positive_rate']:.0%} of human"
+    )
+
+
+def _cut_for(y: np.ndarray, prob: np.ndarray) -> float:
+    """Lowest cut-off that keeps false positives within MAX_FALSE_POSITIVE_RATE."""
+    human = np.sort(prob[y == 0])[::-1]
+    return float(human[int(len(human) * MAX_FALSE_POSITIVE_RATE)])
+
+
+def _evaluate(y: np.ndarray, prob: np.ndarray, cut: float) -> dict[str, float]:
+    flagged = prob > cut
     return {
-        "f1": float(f1_score(y_true, y_pred, zero_division=0)),
-        "precision": float(precision_score(y_true, y_pred, zero_division=0)),
-        "recall": float(recall_score(y_true, y_pred, zero_division=0)),
-        "auroc": float(roc_auc_score(y_true, y_prob)) if len(set(y_true)) > 1 else float("nan"),
-        "ece": _ece(y_true, y_prob),
+        "auroc": float(roc_auc_score(y, prob)),
+        "ece": _ece(y, prob),
+        "cut": cut,
+        "recall": float(flagged[y == 1].mean()),
+        "false_positive_rate": float(flagged[y == 0].mean()),
     }
 
 
-def _print_metrics(label: str, m: dict[str, float]) -> None:
-    print(
-        f"  {label:30s} F1={m['f1']:.3f}  P={m['precision']:.3f}  R={m['recall']:.3f}  "
-        f"AUROC={m['auroc']:.3f}  ECE={m['ece']:.3f}"
-    )
+def _fit(x: np.ndarray, y: np.ndarray, weight: np.ndarray) -> LogisticRegression:
+    return LogisticRegression(**LR_KWARGS).fit(x, y, sample_weight=weight)
+
+
+def compare(feats: pl.DataFrame) -> dict[str, Any]:
+    """Fit on the train rows, pick each cut-off there, report on the test rows.
+
+    Without a test split the reported numbers are cross-validated on train.
+    """
+    x = feats.select(FEATURES).to_numpy()
+    y = (feats["label"] == "ai").cast(pl.Int64).to_numpy()
+    weight = feats["weight"].cast(pl.Float64).fill_null(1.0).to_numpy()
+    groups = feats.select(pl.coalesce("group", "text_hash")).to_series().to_numpy()
+    test = (feats["split"].fill_null("train") == "test").to_numpy()
+    train = ~test
+
+    cv = np.zeros(len(y))
+    folds = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+    train_idx = np.flatnonzero(train)
+    for fit_i, eval_i in folds.split(x[train], y[train], groups[train]):
+        fit_idx, eval_idx = train_idx[fit_i], train_idx[eval_i]
+        model = _fit(x[fit_idx], y[fit_idx], weight[fit_idx])
+        cv[eval_idx] = model.predict_proba(x[eval_idx])[:, 1]
+    final = _fit(x[train], y[train], weight[train])
+
+    on_train = {"judge_only": x @ JUDGE_ONLY_W, "linear": x @ LINEAR_W, "logistic": cv}
+    on_test = {**on_train, "logistic": final.predict_proba(x)[:, 1]}
+    metrics: dict[str, dict[str, dict[str, float]]] = {"train": {}, "test": {}}
+    for name, prob in on_train.items():
+        cut = _cut_for(y[train], prob[train])
+        metrics["train"][name] = _evaluate(y[train], prob[train], cut)
+        if test.any():
+            metrics["test"][name] = _evaluate(y[test], on_test[name][test], cut)
+    return {
+        "coefficients": dict(zip(FEATURES, final.coef_[0].tolist(), strict=True)),
+        "intercept": float(final.intercept_[0]),
+        "metrics": metrics,
+    }
 
 
 async def main_async(args: argparse.Namespace) -> int:
@@ -170,74 +228,17 @@ async def main_async(args: argparse.Namespace) -> int:
         print("ERROR: no detections produced", file=sys.stderr)
         return 1
 
-    feats = feats.with_columns(pl.when(pl.col("label") == "ai").then(1).otherwise(0).alias("y"))
-    print(f"\nUsable samples: {len(feats)}  (human={int((feats['y']==0).sum())}  ai={int((feats['y']==1).sum())})")
+    n_human = int((feats["label"] == "human").sum())
+    n_ai = len(feats) - n_human
+    print(f"\nUsable samples: {len(feats)} of {len(df)}  (human={n_human}  ai={n_ai})")
 
-    feature_cols = ["statistical", "patterns", "llm_judge"]
-    X = feats.select(feature_cols).to_numpy()
-    y = feats["y"].to_numpy()
-    default_prob = feats["default_ai_prob"].to_numpy()
-    if "weight" in feats.columns:
-        sample_weight = feats["weight"].cast(pl.Float64).fill_null(1.0).to_numpy()
-        boosted = int(((sample_weight - 1.0).abs() > 1e-6).sum())
-        if boosted:
-            print(f"  Using sample_weight (mean={sample_weight.mean():.2f}, "
-                  f"max={sample_weight.max():.1f}, boosted={boosted})")
-    else:
-        import numpy as _np
-
-        sample_weight = _np.ones(len(feats), dtype=float)
-
-    print("\n=== Default ENV weights (statistical=0.25, patterns=0.35, llm=0.40) ===")
-    default_metrics = _metrics(y, default_prob)
-    _print_metrics("default", default_metrics)
-
-    # C=0.3 — stronger L2 regularization keeps coefficients modest, so a
-    # mid-range layer score (e.g. LLM 0.16) cannot single-handedly push final
-    # probability into the 'likely_human' zone for an obvious human text.
-    LR_KWARGS = {"C": 0.3, "class_weight": "balanced", "max_iter": 1000}
-
-    print(f"\n=== Logistic regression (5-fold CV, C={LR_KWARGS['C']}) ===")
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    cv_probs = np.zeros_like(y, dtype=float)
-    for fold, (train_idx, test_idx) in enumerate(skf.split(X, y)):
-        m = LogisticRegression(**LR_KWARGS)
-        m.fit(X[train_idx], y[train_idx], sample_weight=sample_weight[train_idx])
-        cv_probs[test_idx] = m.predict_proba(X[test_idx])[:, 1]
-    cv_metrics = _metrics(y, cv_probs)
-    _print_metrics("logistic (5-fold CV)", cv_metrics)
-
-    final = LogisticRegression(**LR_KWARGS)
-    final.fit(X, y, sample_weight=sample_weight)
-    coefs = final.coef_[0].tolist()
-    intercept = float(final.intercept_[0])
-    final_metrics = _metrics(y, final.predict_proba(X)[:, 1])
-    _print_metrics("logistic (full-fit, train)", final_metrics)
-
-    print(f"\nLearned coefficients: stat={coefs[0]:+.3f}  pat={coefs[1]:+.3f}  llm={coefs[2]:+.3f}  bias={intercept:+.3f}")
-
-    # Isotonic calibration on out-of-fold CV probabilities. This maps the raw
-    # logistic output to true empirical frequency, so a logit-distorted 22%
-    # becomes the actual ~5-8% that the data supports.
-    print("\n=== Isotonic calibration (on CV out-of-fold probs) ===")
-    iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
-    iso.fit(cv_probs, y, sample_weight=sample_weight)
-    calibrated_probs = iso.predict(cv_probs)
-    calibrated_metrics = _metrics(y, calibrated_probs)
-    _print_metrics("isotonic-on-CV", calibrated_metrics)
-
-    # Serialise the isotonic curve as a piecewise-linear (x, y) lookup.
-    iso_x = iso.X_thresholds_.tolist()
-    iso_y = iso.y_thresholds_.tolist()
-    print(f"  curve knots: {len(iso_x)}")
-
-    print("\n=== Per-language slice (CV probs, post-isotonic) ===")
-    for lang in ["en", "ru"]:
-        mask = feats["language"].to_numpy() == lang
-        if mask.sum() < 5:
-            continue
-        slice_metrics = _metrics(y[mask], calibrated_probs[mask])
-        _print_metrics(f"{lang} (n={int(mask.sum())})", slice_metrics)
+    result = compare(feats)
+    for split, rows in result["metrics"].items():
+        if rows:
+            print(f"\n=== {split} ===")
+            for name, m in rows.items():
+                _print_metrics(name, m)
+    print(f"\nLogistic: {result['coefficients']}  bias={result['intercept']:+.3f}")
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -247,21 +248,13 @@ async def main_async(args: argparse.Namespace) -> int:
             "human": [str(p) for p in human_paths],
             "ai": [str(p) for p in ai_paths],
             "mode": args.mode,
-            "samples_total": int(len(feats)),
-            "samples_human": int((feats["y"] == 0).sum()),
-            "samples_ai": int((feats["y"] == 1).sum()),
+            "samples_total": len(feats),
+            "samples_human": n_human,
+            "samples_ai": n_ai,
         },
-        "features": feature_cols,
-        "coefficients": dict(zip(feature_cols, coefs)),
-        "intercept": intercept,
-        "use_logistic": True,
-        "isotonic": {"x": iso_x, "y": iso_y},
-        "metrics": {
-            "default": default_metrics,
-            "logistic_cv": cv_metrics,
-            "logistic_full_train": final_metrics,
-            "isotonic_cv": calibrated_metrics,
-        },
+        "features": FEATURES,
+        "use_logistic": False,
+        **result,
     }
     output.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
     print(f"\nWrote {output}")
@@ -277,9 +270,9 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument(
         "--mode",
-        default="fast",
+        default="balanced",
         choices=["fast", "balanced", "thorough"],
-        help="Detection mode used during calibration. balanced enables sentence-level judge.",
+        help="Detection mode used during calibration; must match what production serves.",
     )
     parser.add_argument("--output", default="models/aggregator_v1.json")
     args = parser.parse_args()

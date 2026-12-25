@@ -21,21 +21,8 @@ _HUMAN_REWRITE = (
 
 
 def _holistic_payload(ai_score: float) -> dict:
-    """Build a fake holistic-judge response. ai_score=1.0 ⇒ AI, 0.0 ⇒ human."""
-    human = 1.0 - ai_score
-    return {
-        "scores": {
-            "opening": {"score": human, "evidence": ""},
-            "closing": {"score": human, "evidence": ""},
-            "phrases": {"score": human, "evidence": ""},
-            "structures": {"score": human, "evidence": ""},
-            "specificity": {"score": human, "evidence": ""},
-            "voice": {"score": human, "evidence": ""},
-            "formatting": {"score": human, "evidence": ""},
-            "tone": {"score": human, "evidence": ""},
-        },
-        "summary": f"holistic summary (ai_score={ai_score})",
-    }
+    """Build a fake whole-text judge reply. ai_score=1.0 ⇒ AI, 0.0 ⇒ human."""
+    return {"ai_probability": round(ai_score * 100), "reason": f"ai_score={ai_score}"}
 
 
 def _sentence_payload(ai_scores: list[float]) -> dict:
@@ -53,7 +40,7 @@ async def test_rewrite_skipped_when_already_human(client, auth_headers, monkeypa
     """If detection already returns ai_p <= target, rewrite is a no-op."""
     calls = {"n": 0}
 
-    async def fake_llm_call(settings, model, system_prompt, user_prompt, schema):
+    async def fake_llm_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
         calls["n"] += 1
         is_sentence = "sentences" in schema["name"] or "SENTENCES" in user_prompt
         payload = _sentence_payload([0.05, 0.05, 0.05]) if is_sentence else _holistic_payload(0.05)
@@ -84,7 +71,7 @@ async def test_rewrite_lowers_ai_probability(client, auth_headers, monkeypatch) 
     """Mocked rewriter reduces AI signal; second detection returns below target."""
     state = {"holistic_calls": 0}
 
-    async def fake_judge_call(settings, model, system_prompt, user_prompt, schema):
+    async def fake_judge_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
         is_sentence = "SENTENCES" in user_prompt
         if is_sentence:
             payload = (

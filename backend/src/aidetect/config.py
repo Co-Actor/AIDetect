@@ -46,23 +46,27 @@ class Settings(BaseSettings):
 
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    llm_judge_model_fast: str = "anthropic/claude-haiku-4-5"
-    llm_judge_model_balanced: str = "anthropic/claude-haiku-4-5"
-    llm_judge_model_thorough: str = "anthropic/claude-sonnet-4-6"
+    llm_judge_model_fast: str = "anthropic/claude-sonnet-5-6"
+    llm_judge_model_balanced: str = "anthropic/claude-sonnet-5-6"
+    llm_judge_model_thorough: str = "anthropic/claude-sonnet-5-6"
+    # Per-sentence scores only drive highlights, not the overall score.
+    llm_sentence_model: str = "anthropic/claude-haiku-4-5"
     llm_judge_timeout_sec: float = 20.0
-    # Rewriting uses its own model: the judge must stay on the model the
-    # aggregator was calibrated for, the rewriter is free to change.
+    # Rewriting uses its own model: the judge must stay on the model its prompt
+    # and cut-off were measured with, the rewriter is free to change.
     llm_rewriter_model: str = "anthropic/claude-sonnet-5-6"
 
     max_text_length: int = 100_000
     default_mode: Literal["fast", "balanced", "thorough"] = "balanced"
 
-    agg_weight_statistical: float = 0.25
-    agg_weight_patterns: float = 0.35
-    agg_weight_llm_judge: float = 0.40
+    # The judge alone decides: on the December 2026 benchmark the other two layers
+    # did not improve the score. They only explain it.
+    agg_weight_statistical: float = 0.0
+    agg_weight_patterns: float = 0.0
+    agg_weight_llm_judge: float = 1.0
 
     rubric_version: str = "v1"
-    model_version: str = "aidetect-0.1.0"
+    model_version: str = "aidetect-0.2.0"
 
     cache_ttl_result: int = 7 * 24 * 3600
     cache_ttl_idempotency: int = 24 * 3600

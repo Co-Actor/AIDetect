@@ -1,8 +1,8 @@
 """Combine layer scores into a final probability + verdict + severity.
 
-If ``models/aggregator_v1.json`` exists (produced by ``scripts/calibrate.py``),
-the aggregator uses the fitted logistic-regression coefficients via a sigmoid.
-Otherwise it falls back to the linear weighted average from ENV.
+By default the LLM judge alone decides (ENV weights 0/0/1). If
+``models/aggregator_v1.json`` exists with ``use_logistic: true`` (produced by
+``scripts/calibrate.py``), its fitted logistic regression is used instead.
 """
 from __future__ import annotations
 
@@ -137,6 +137,8 @@ def _linear_probability(
     if not available:
         return 0.5, 0.0
     total_w = sum(weights[k] for k in available)
+    if total_w == 0:  # only layers that carry no weight: nothing to decide on
+        return 0.5, 0.0
     weighted = sum(scores[k] * weights[k] for k in available)  # type: ignore[operator]
     return max(0.0, min(1.0, weighted / total_w)), total_w
 
@@ -163,18 +165,12 @@ def aggregate(
 
     if ai_prob is None:
         ai_prob, _ = _linear_probability(scores, settings)
-
-    # Sanity floor: when no individual layer signals more than 30% AI AND
-    # patterns layer is quiet, the calibrated aggregator can still output ~20%
-    # due to a residual logit prior (LLM-judge over-flags some formalised but
-    # human prose). In that unanimous-human case, trust the layers and clamp
-    # the final probability. We do NOT apply the floor when patterns >= 0.15:
-    # concrete AI phrase/structure hits are our most reliable signal, so any
-    # meaningful patterns score means we keep the calibrated number.
-    pat_score = scores.get("patterns") or 0.0
-    non_null_scores = [v for v in scores.values() if v is not None]
-    if non_null_scores and pat_score < 0.15:
-        max_layer = max(non_null_scores)
+    elif (scores.get("patterns") or 0.0) < 0.15:
+        # Sanity floor for the fitted formula only: when no layer signals more than
+        # 30% AI and patterns are quiet, it can still output ~20% due to a residual
+        # logit prior. Trust the unanimous layers and clamp. We do NOT do this when
+        # patterns >= 0.15: concrete phrase/structure hits keep the fitted number.
+        max_layer = max(v for v in scores.values() if v is not None)
         if max_layer < 0.30:
             # Linear cap: max_layer=0 → 0.03, max_layer=0.30 → 0.12.
             cap = 0.03 + (0.12 - 0.03) * (max_layer / 0.30)

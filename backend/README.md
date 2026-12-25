@@ -6,7 +6,7 @@ FastAPI service implementing the AI-text detection API.
 
 - Python 3.12, FastAPI, Pydantic v2
 - Redis (optional cache + idempotency; in-memory fallback if unavailable)
-- OpenRouter for LLM-as-judge (default: `claude-haiku-4-5`)
+- OpenRouter for LLM-as-judge (default: `claude-sonnet-5-6`)
 - No database — auth is a single shared token, feedback writes to `data/feedback.jsonl`,
   ground-truth datasets live in `data/ground_truth/*.parquet`.
   A real DB will be introduced once we publish API keys to third parties.
@@ -71,4 +71,4 @@ uv run pytest
 
 - `scripts/build_ground_truth.py` — pulls labelled posts from Co.Actor read-only DB.
 - `scripts/synth_ai_posts.py` — generates AI samples via OpenRouter for balanced training.
-- `scripts/calibrate.py` — fits aggregator weights, writes `models/aggregator_v1.json`.
+- `scripts/calibrate.py` — compares judge-only with fitted weights, writes `models/aggregator_v1.json` switched off.

@@ -7,16 +7,16 @@
 
 ## 1. What this project is
 
-**AIDetect** — multi-signal AI text detector. Hybrid scoring: three independent
-signal layers feed a calibrated aggregator.
+**AIDetect** — multi-signal AI text detector. Three signal layers; the LLM judge
+alone sets the score, the other two explain it.
 
 | Layer | What it does | Latency | Source |
 |---|---|---|---|
 | **A. Statistical** | burstiness, type-token ratio, sentence-CV, formatting density | ~5 ms (sync) | backend / `services/` |
 | **B. Pattern matching** | banned phrases, structural patterns, formatting habits | ~10 ms (sync) | `backend/src/aidetect/rubric/v1/` |
-| **C. LLM-as-judge** | rubric-based scoring via OpenRouter (default `claude-haiku-4-5`) | 1–3 s (async) | OpenRouter API |
+| **C. LLM-as-judge** | direct "who wrote this" question via OpenRouter (default `claude-sonnet-5-6`, low effort); per-sentence highlights on `claude-haiku-4-5` | async | OpenRouter API |
 
-Aggregator weights are calibrated on a ground-truth dataset (Co.Actor live posts + synthetic AI + public benchmarks).
+The judge prompt and its 0.5 cut-off were measured on the December 2026 benchmark (`backend/data/ground_truth/benchmark_2026_12.parquet.meta.json`).
 
 **Working title — public name not chosen yet.** Status: Phase 0 (skeleton), Phase 1 (MVP) in progress.
 

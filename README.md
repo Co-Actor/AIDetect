@@ -43,13 +43,13 @@ docker compose up --build
 
 ## Architecture
 
-Three independent signal layers feed a calibrated aggregator:
+Three signal layers. The LLM judge alone sets the score; the other two explain it:
 
 - **Layer A — Statistical** (sync, ~5ms): burstiness, TTR, sentence-CV, formatting density.
 - **Layer B — Pattern matching** (sync, ~10ms): banned phrases, structural patterns, formatting habits. Driven by `backend/src/aidetect/rubric/v1/`.
-- **Layer C — LLM-as-judge** (async, 1-3s): rubric-based scoring via OpenRouter (default `claude-haiku-4-5`).
+- **Layer C — LLM-as-judge** (async): asks "who wrote this text?" via OpenRouter (default `claude-sonnet-5-6`, low effort); per-sentence highlights use `claude-haiku-4-5`.
 
-Aggregator weights are calibrated on a ground-truth dataset (Co.Actor live posts + synthetic AI + public benchmarks).
+The judge prompt and its 0.5 cut-off were measured on the December 2026 benchmark, see `backend/data/ground_truth/benchmark_2026_12.parquet.meta.json`.
 
 ## Status
 

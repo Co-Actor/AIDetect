@@ -23,7 +23,8 @@ class RewriteOptions(BaseModel):
         default_factory=lambda: ["facts", "numbers", "code_blocks", "urls"]
     )
     max_iterations: int = Field(default=2, ge=1, le=4)
-    target_ai_probability: float = Field(default=0.30, ge=0.0, le=1.0)
+    # Just under the 0.5 verdict cut-off: done once the text is no longer called AI.
+    target_ai_probability: float = Field(default=0.49, ge=0.0, le=1.0)
 
 
 class RewriteRequest(BaseModel):

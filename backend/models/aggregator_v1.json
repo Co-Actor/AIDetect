@@ -25,7 +25,7 @@
     "llm_judge": 4.059465532800424
   },
   "intercept": -1.454375980067721,
-  "use_logistic": true,
+  "use_logistic": false,
   "isotonic": {
     "x": [
       0.30451049831411314,

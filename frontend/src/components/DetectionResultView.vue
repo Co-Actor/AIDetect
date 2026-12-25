@@ -107,6 +107,10 @@ function rubricBarColor(score: number): string {
   <div class="editorial-rule q-my-lg"></div>
 
   <!-- collapsible signal sections -->
+  <!-- results saved before the judge alone decided still carry rubric scores -->
+  <p v-if="!rubricEntries.length" class="empty-note q-mb-md">
+    The score comes from the AI judge (03). The other sections are hints for editing.
+  </p>
   <div class="signal-sections">
     <!-- statistical -->
     <q-expansion-item
@@ -186,9 +190,9 @@ function rubricBarColor(score: number): string {
       <template #header>
         <div class="row full-width items-baseline">
           <span class="eyebrow">03</span>
-          <span class="section-title q-ml-md">LLM rubric</span>
+          <span class="section-title q-ml-md">AI judge</span>
           <q-space />
-          <span v-if="!result.signals.llm_judge.error"
+          <span v-if="result.signals.llm_judge.summary || !result.signals.llm_judge.error"
                 class="font-mono section-num"
                 :class="aiClass(result.signals.llm_judge.score)">
             {{ pct(result.signals.llm_judge.score) }} ai
@@ -196,14 +200,15 @@ function rubricBarColor(score: number): string {
         </div>
       </template>
       <div class="signal-body">
+        <!-- the judge can succeed while the sentence highlights fail: show both -->
+        <p v-if="result.signals.llm_judge.summary"
+           class="judge-summary q-mb-md">
+          {{ result.signals.llm_judge.summary }}
+        </p>
         <div v-if="result.signals.llm_judge.error" class="empty-note">
           {{ result.signals.llm_judge.error }}
         </div>
         <template v-else>
-          <p v-if="result.signals.llm_judge.summary"
-             class="judge-summary q-mb-md">
-            {{ result.signals.llm_judge.summary }}
-          </p>
           <div v-if="rubricEntries.length" class="rubric-grid">
             <div v-for="e in rubricEntries" :key="e.id" class="rubric-row">
               <div class="rubric-head">
@@ -235,7 +240,6 @@ function rubricBarColor(score: number): string {
           <q-space />
           <span class="font-mono section-num">
             {{ result.signals.llm_judge.sentence_aggregate?.count ?? 0 }} sentences
-            · mean {{ pct(result.signals.llm_judge.sentence_aggregate?.mean) }}
           </span>
         </div>
       </template>
