@@ -11,19 +11,6 @@ image:
   pullPolicy: Always
   pullSecretName: ""  # AKS kubelet has AcrPull on publoraacrdev, no secret needed
 
-backend:
-  env:
-    # TEMPORARY until the aggregator is recalibrated: score by the LLM judge
-    # alone (the clamps in aggregator.py still apply).
-    # The default weights leave almost every AI text below the 0.30 threshold.
-    # MODEL_VERSION is part of the result cache key, so change it with the weights.
-    # To revert, delete this whole `backend:` block. An empty `env:` would wipe the
-    # settings inherited from values.yaml.
-    AGG_WEIGHT_STATISTICAL: "0"
-    AGG_WEIGHT_PATTERNS: "0"
-    AGG_WEIGHT_LLM_JUDGE: "1"
-    MODEL_VERSION: "aidetect-0.1.0-judge-only"
-
 ingress:
   enabled: true
   tlsSecretName: aidetect-dev-tls
