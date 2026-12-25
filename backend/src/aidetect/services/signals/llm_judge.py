@@ -6,6 +6,7 @@ gracefully to a neutral 0.5 with an explanatory error message.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -25,11 +26,16 @@ logger = logging.getLogger(__name__)
 
 _PROMPTS_PATH_TPL = Path(__file__).resolve().parents[2] / "rubric" / "{ver}" / "prompts.yaml"
 _TRUNCATE_TO = 6000  # ~1500 tokens
-_TIMEOUT = 20.0
+_DEADLINE_SEC = 25.0  # whole judge step, retries included; the UI gives up after 30 s
 _NEUTRAL_SCORE = 0.5
 _MAX_SENTENCES = 25
 _MIN_SENT_CHARS = 12
+_MAX_OUTPUT_TOKENS = 4000  # reasoning models also spend this on thinking; 1500 cut the JSON
 _BLEND_WEIGHT_HOLISTIC = 0.5  # final llm_score = blend * holistic + (1-blend) * sentence_mean
+
+
+class JudgeUnavailableError(Exception):
+    """The holistic judge gave no usable answer, so there is no score to report."""
 
 
 @lru_cache(maxsize=4)
@@ -103,15 +109,16 @@ def _parse_content(content: str) -> dict[str, Any]:
         s = s.strip()
         if s.endswith("```"):
             s = s[:-3].strip()
-    return json.loads(s)
+    parsed = json.loads(s)
+    if not isinstance(parsed, dict):
+        raise TypeError("reply is not a JSON object")
+    return parsed
 
 
 @tenacity.retry(
     wait=tenacity.wait_exponential(multiplier=1, min=1, max=4),
     stop=tenacity.stop_after_attempt(2),
-    retry=tenacity.retry_if_exception_type(
-        (httpx.NetworkError, httpx.TimeoutException)
-    ),
+    retry=tenacity.retry_if_exception_type(httpx.NetworkError),
     reraise=True,
 )
 async def _call_openrouter(
@@ -120,7 +127,7 @@ async def _call_openrouter(
     body = {
         "model": model,
         "temperature": 0.0,
-        "max_tokens": 1500,
+        "max_tokens": _MAX_OUTPUT_TOKENS,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -133,7 +140,7 @@ async def _call_openrouter(
         "HTTP-Referer": "https://aidetect.local",
         "X-Title": "AIDetect",
     }
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+    async with httpx.AsyncClient(timeout=settings.llm_judge_timeout_sec) as client:
         resp = await client.post(
             f"{settings.openrouter_base_url.rstrip('/')}/chat/completions",
             json=body,
@@ -146,7 +153,9 @@ async def _call_openrouter(
 def _aggregate(
     parsed: dict[str, Any], dimensions: list[dict[str, Any]]
 ) -> tuple[float, dict[str, RubricDimensionScore]]:
-    scores_in = parsed.get("scores") or {}
+    scores_in = parsed.get("scores")
+    if not isinstance(scores_in, dict):
+        scores_in = {}
     weights = {d["id"]: float(d["weight"]) for d in dimensions}
     total_w = 0.0
     weighted = 0.0
@@ -252,8 +261,8 @@ def _aggregate_sentence_scores(
             )
         )
         ai_scores.append(ai)
-    if not ai_scores:
-        return None
+    if len(ai_scores) != len(sentences):
+        return None  # the prompt asks for every sentence; a partial median would mislead
     aggregate = {
         "count": len(ai_scores),
         "mean": round(sum(ai_scores) / len(ai_scores), 4),
@@ -303,7 +312,7 @@ async def _run_holistic(
         _end_generation(generation, output=None, level="ERROR",
                         status_message=f"HTTP {exc.response.status_code}")
         return _NEUTRAL_SCORE, {}, None, f"OpenRouter HTTP {exc.response.status_code}", None
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, json.JSONDecodeError) as exc:
         logger.warning("[llm_judge:holistic] %s", exc)
         _end_generation(generation, output=None, level="ERROR",
                         status_message=exc.__class__.__name__)
@@ -311,12 +320,15 @@ async def _run_holistic(
     try:
         content = raw["choices"][0]["message"]["content"]
         parsed = _parse_content(content)
-    except (KeyError, IndexError, json.JSONDecodeError, TypeError) as exc:
+    except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
         _end_generation(generation, output=None, level="ERROR",
                         status_message=f"unparsable: {exc.__class__.__name__}")
         return _NEUTRAL_SCORE, {}, None, f"unparsable: {exc.__class__.__name__}", None
 
     ai_score, rubric = _aggregate(parsed, dimensions)
+    if not rubric:
+        _end_generation(generation, output=parsed, level="WARNING", status_message="empty rubric")
+        return _NEUTRAL_SCORE, {}, None, "empty rubric", None
     summary = parsed.get("summary") if isinstance(parsed.get("summary"), str) else None
     usage = _extract_usage(raw.get("usage"))
     _end_generation(generation, output=parsed, usage=usage)
@@ -383,7 +395,7 @@ async def _run_sentence(
 
     sentences = _select_sentences(_split_sentences(text))
     if len(sentences) < 3:
-        return None, None, "too few sentences for sentence-level judge", None
+        return None, None, None, None  # expected for short texts, not a failure
 
     user_prompt = _build_sentence_user_message(sentences, instructions)
     schema = _build_sentence_schema(len(sentences))
@@ -413,7 +425,7 @@ async def _run_sentence(
         _end_generation(generation, output=None, level="ERROR",
                         status_message=f"HTTP {exc.response.status_code}")
         return None, None, f"sentence: OpenRouter HTTP {exc.response.status_code}", None
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, json.JSONDecodeError) as exc:
         logger.warning("[llm_judge:sent] %s", exc)
         _end_generation(generation, output=None, level="ERROR",
                         status_message=exc.__class__.__name__)
@@ -421,7 +433,7 @@ async def _run_sentence(
     try:
         content = raw["choices"][0]["message"]["content"]
         parsed = _parse_content(content)
-    except (KeyError, IndexError, json.JSONDecodeError, TypeError) as exc:
+    except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
         _end_generation(generation, output=None, level="ERROR",
                         status_message=f"unparsable: {exc.__class__.__name__}")
         return None, None, f"sentence: unparsable: {exc.__class__.__name__}", None
@@ -429,8 +441,8 @@ async def _run_sentence(
     res = _aggregate_sentence_scores(parsed, sentences)
     if res is None:
         _end_generation(generation, output=parsed, level="WARNING",
-                        status_message="empty aggregate")
-        return None, None, "sentence: empty aggregate", None
+                        status_message="incomplete reply")
+        return None, None, "sentence: incomplete reply", None
     sentence_scores, aggregate = res
     usage = _extract_usage(raw.get("usage"))
     _end_generation(generation, output={"aggregate": aggregate}, usage=usage)
@@ -455,27 +467,37 @@ async def compute_llm_judge(
             score=_NEUTRAL_SCORE, model=model, summary=None, error="empty text"
         )
 
-    import asyncio as _asyncio
-
     if mode == "fast":
-        ai_score, rubric, summary, error, usage = await _run_holistic(
-            settings, text, mode, trace=trace
-        )
+        try:
+            async with asyncio.timeout(_DEADLINE_SEC):
+                ai_score, rubric, summary, error, usage = await _run_holistic(
+                    settings, text, mode, trace=trace
+                )
+        except TimeoutError as exc:
+            raise JudgeUnavailableError("timed out") from exc
+        if error:
+            raise JudgeUnavailableError(error)
         return LLMJudgeSignal(
             score=round(ai_score, 4),
             model=model,
             summary=summary,
             rubric_scores=rubric or None,
-            error=error,
             usage=usage,
         )
 
-    holistic_task = _asyncio.create_task(_run_holistic(settings, text, mode, trace=trace))
-    sentence_task = _asyncio.create_task(_run_sentence(settings, text, mode, trace=trace))
-    holistic_result, sentence_result = await _asyncio.gather(holistic_task, sentence_task)
+    try:
+        async with asyncio.timeout(_DEADLINE_SEC):
+            holistic_result, sentence_result = await asyncio.gather(
+                _run_holistic(settings, text, mode, trace=trace),
+                _run_sentence(settings, text, mode, trace=trace),
+            )
+    except TimeoutError as exc:
+        raise JudgeUnavailableError("timed out") from exc
 
     ai_score, rubric, summary, h_error, h_usage = holistic_result
     sentence_scores, aggregate, s_error, s_usage = sentence_result
+    if h_error:
+        raise JudgeUnavailableError(h_error)
 
     blended = ai_score
     if aggregate is not None:
@@ -483,9 +505,6 @@ async def compute_llm_judge(
         # (e.g. a satirical one-liner that the model over-flags as AI).
         sent_centre = aggregate.get("median", aggregate["mean"])
         blended = _BLEND_WEIGHT_HOLISTIC * ai_score + (1.0 - _BLEND_WEIGHT_HOLISTIC) * sent_centre
-
-    error_parts = [e for e in (h_error, s_error) if e]
-    error_msg = "; ".join(error_parts) if error_parts else None
 
     combined_usage: dict[str, int] | None = None
     for u in (h_usage, s_usage):
@@ -502,7 +521,7 @@ async def compute_llm_judge(
         model=model,
         summary=summary,
         rubric_scores=rubric or None,
-        error=error_msg,
+        error=s_error,
         sentence_scores=sentence_scores,
         sentence_aggregate=aggregate,
         usage=combined_usage,

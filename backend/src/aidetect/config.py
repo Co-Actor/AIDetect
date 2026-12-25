@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     llm_judge_model_balanced: str = "anthropic/claude-haiku-4-5"
     llm_judge_model_thorough: str = "anthropic/claude-sonnet-4-6"
     llm_judge_timeout_sec: float = 20.0
+    # Rewriting uses its own model: the judge must stay on the model the
+    # aggregator was calibrated for, the rewriter is free to change.
+    llm_rewriter_model: str = "anthropic/claude-sonnet-5-6"
 
     max_text_length: int = 100_000
     default_mode: Literal["fast", "balanced", "thorough"] = "balanced"

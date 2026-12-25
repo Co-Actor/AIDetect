@@ -2,8 +2,9 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -15,6 +16,7 @@ from aidetect.db.models import User
 from aidetect.db.session import get_engine
 from aidetect.services.cache import close_cache
 from aidetect.services.observability import flush_observer, get_observer
+from aidetect.services.signals.llm_judge import JudgeUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,15 @@ async def _promote_configured_admins(engine: AsyncEngine, settings: Settings) ->
         return
     async with engine.begin() as conn:
         await conn.execute(update(User).where(User.email.in_(emails)).values(is_admin=True))
+
+
+async def _judge_unavailable(_request: Request, exc: Exception) -> JSONResponse:
+    """Without the judge there is no honest score, so say that instead of guessing one."""
+    logger.warning("judge unavailable: %s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "The check could not be completed. Please try again in a minute."},
+    )
 
 
 @asynccontextmanager
@@ -70,6 +81,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_exception_handler(JudgeUnavailableError, _judge_unavailable)
     app.include_router(api_router, prefix="/v1")
     return app
 

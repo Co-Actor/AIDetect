@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -8,7 +9,7 @@ import pytest
 
 from aidetect.config import Settings
 from aidetect.services.signals import llm_judge as llm_judge_module
-from aidetect.services.signals.llm_judge import compute_llm_judge
+from aidetect.services.signals.llm_judge import JudgeUnavailableError, compute_llm_judge
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -104,11 +105,10 @@ async def test_handles_http_error(monkeypatch) -> None:
         raise httpx.HTTPStatusError("rate limit", request=request, response=response)
 
     monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
-    sig = await compute_llm_judge(
-        "Some test text", mode="balanced", settings=_settings(openrouter_api_key="test-key")
-    )
-    assert sig.score == 0.5
-    assert sig.error and "429" in sig.error
+    with pytest.raises(JudgeUnavailableError, match="429"):
+        await compute_llm_judge(
+            "Some test text", mode="balanced", settings=_settings(openrouter_api_key="test-key")
+        )
 
 
 @pytest.mark.asyncio
@@ -164,14 +164,142 @@ async def test_sentence_level_blends_with_holistic(monkeypatch) -> None:
     assert sig.usage and sig.usage["total_tokens"] == 1400  # 700 × 2 calls
 
 
-@pytest.mark.asyncio
-async def test_handles_unparseable_response(monkeypatch) -> None:
-    async def fake_call(*_args, **_kwargs):
-        return {"choices": [{"message": {"content": "not json at all"}}]}
+_THREE_SENTENCES = (
+    "One plain sentence here. Another plain sentence here. A third plain sentence here."
+)
+_DIMENSIONS = (
+    "opening", "closing", "phrases", "structures", "specificity", "voice", "formatting", "tone",
+)
+
+
+def _reply(content: Any) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": content}}]}
+
+
+def _holistic(ai: float) -> str:
+    scores = {d: {"score": 1.0 - ai, "evidence": ""} for d in _DIMENSIONS}
+    return json.dumps({"scores": scores, "summary": "ok"})
+
+
+def _patch_judges(monkeypatch, *, holistic: Any, sentence: Any) -> None:
+    """Route each judge call to a canned reply; an exception instance is raised."""
+
+    async def fake_call(settings, model, system_prompt, user_prompt, schema):
+        reply = sentence if "SENTENCES" in user_prompt else holistic
+        if isinstance(reply, Exception):
+            raise reply
+        return _reply(reply)
 
     monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fast", "balanced"])
+@pytest.mark.parametrize(
+    "content",
+    [None, "", "not json at all", "null", "[]", "{}", '{"scores": {}}', '{"scores": "high"}'],
+)
+async def test_unusable_holistic_reply_is_not_a_score(monkeypatch, mode, content) -> None:
+    complete = json.dumps({"sentences": [{"i": i, "score": 0.9, "reason": ""} for i in (1, 2, 3)]})
+    _patch_judges(monkeypatch, holistic=content, sentence=complete)
+    with pytest.raises(JudgeUnavailableError):
+        await compute_llm_judge(
+            _THREE_SENTENCES, mode=mode, settings=_settings(openrouter_api_key="k")
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        httpx.ConnectError("down"),
+        None,
+        "[]",
+        json.dumps({"sentences": []}),
+        json.dumps({"sentences": [{"i": 1, "score": 0.0, "reason": ""}]}),
+    ],
+)
+async def test_sentence_judge_failure_falls_back_to_holistic(monkeypatch, sentence) -> None:
+    _patch_judges(monkeypatch, holistic=_holistic(0.2), sentence=sentence)
     sig = await compute_llm_judge(
-        "Some text.", mode="balanced", settings=_settings(openrouter_api_key="test-key")
+        _THREE_SENTENCES, mode="balanced", settings=_settings(openrouter_api_key="k")
     )
-    assert sig.score == 0.5
-    assert sig.error and "unparsable" in sig.error
+    assert sig.score == pytest.approx(0.2)
+    assert sig.sentence_scores is None
+    assert sig.error and sig.error.startswith("sentence:")
+
+
+@pytest.mark.asyncio
+async def test_short_text_is_not_an_error(monkeypatch) -> None:
+    _patch_judges(monkeypatch, holistic=_holistic(0.2), sentence=AssertionError("not expected"))
+    sig = await compute_llm_judge(
+        "One plain sentence here.", mode="balanced", settings=_settings(openrouter_api_key="k")
+    )
+    assert sig.score == pytest.approx(0.2)
+    assert sig.error is None
+
+
+@pytest.mark.asyncio
+async def test_judge_has_an_overall_deadline(monkeypatch) -> None:
+    async def hang(*_args, **_kwargs):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(llm_judge_module, "_call_openrouter", hang)
+    monkeypatch.setattr(llm_judge_module, "_DEADLINE_SEC", 0.05)
+    with pytest.raises(JudgeUnavailableError, match="timed out"):
+        await compute_llm_judge(
+            _THREE_SENTENCES, mode="balanced", settings=_settings(openrouter_api_key="k")
+        )
+
+
+def _patch_post(monkeypatch, outcome: Any) -> dict[str, Any]:
+    """Replace the HTTP POST; record the request, client timeout and number of attempts."""
+    seen: dict[str, Any] = {"attempts": 0}
+
+    async def fake_post(self, url, *, json, headers):
+        seen.update(json, timeout=self.timeout.read)
+        seen["attempts"] += 1
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(200, text=outcome, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)  # tenacity back-off
+    return seen
+
+
+async def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_judge_request_limits(monkeypatch) -> None:
+    sent = _patch_post(monkeypatch, "{}")
+    settings = _settings(openrouter_api_key="k", llm_judge_timeout_sec=7.0)
+    await llm_judge_module._call_openrouter(settings, "m", "s", "u", {})
+    assert sent["max_tokens"] >= 4000
+    assert sent["timeout"] == 7.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "attempts"), [(httpx.ReadTimeout("slow"), 1), (httpx.ConnectError("down"), 2)]
+)
+async def test_judge_retries_connection_errors_but_not_timeouts(
+    monkeypatch, error, attempts
+) -> None:
+    sent = _patch_post(monkeypatch, error)
+    with pytest.raises(JudgeUnavailableError):
+        await compute_llm_judge(
+            "One plain sentence here.", mode="fast", settings=_settings(openrouter_api_key="k")
+        )
+    assert sent["attempts"] == attempts
+
+
+@pytest.mark.asyncio
+async def test_non_json_http_body_is_a_judge_failure(monkeypatch) -> None:
+    _patch_post(monkeypatch, "<html>bad gateway</html>")
+    with pytest.raises(JudgeUnavailableError):
+        await compute_llm_judge(
+            "One plain sentence here.", mode="fast", settings=_settings(openrouter_api_key="k")
+        )

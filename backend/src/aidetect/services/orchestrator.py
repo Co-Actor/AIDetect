@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 from aidetect.config import Settings
 from aidetect.schemas.detection import (
+    DetectionOptions,
     DetectionRequest,
     DetectionResponse,
     Evidence,
@@ -49,9 +50,14 @@ class Orchestrator:
 
     @staticmethod
     def _result_cache_key(
-        rubric_version: str, model_version: str, mode: str, text_hash: str
+        rubric_version: str,
+        model_version: str,
+        judge_model: str,
+        mode: str,
+        language: str,
+        text_hash: str,
     ) -> str:
-        return f"r:{rubric_version}:{model_version}:{mode}:{text_hash}"
+        return f"r:{rubric_version}:{model_version}:{judge_model}:{mode}:{language}:{text_hash}"
 
     @staticmethod
     def _idempotency_key(key: str) -> str:
@@ -84,9 +90,15 @@ class Orchestrator:
         if idempotency_key:
             cached = await self.cache.get(self._idempotency_key(idempotency_key))
             if cached:
-                return self._mark_cached(DetectionResponse.model_validate_json(cached))
+                response = self._mark_cached(DetectionResponse.model_validate_json(cached))
+                return self._apply_options(response, req.options)
 
-        result_key = self._result_cache_key(rubric_version, model_version, req.mode, text_hash)
+        judge_model = (
+            self.settings.model_for_mode(req.mode) if self.settings.openrouter_api_key else "none"
+        )
+        result_key = self._result_cache_key(
+            rubric_version, model_version, judge_model, req.mode, req.language, text_hash
+        )
         cached = await self.cache.get(result_key)
         if cached:
             response = self._mark_cached(DetectionResponse.model_validate_json(cached))
@@ -96,7 +108,7 @@ class Orchestrator:
                     self.settings.cache_ttl_idempotency,
                     response.model_dump_json(),
                 )
-            return response
+            return self._apply_options(response, req.options)
 
         lang = req.language if req.language != "auto" else (_detect_language(text) or "unknown")
 
@@ -121,69 +133,57 @@ class Orchestrator:
 
         result = aggregate(statistical, patterns, llm_judge, self.settings)
 
-        signals = (
-            Signals(statistical=statistical, patterns=patterns, llm_judge=llm_judge)
-            if req.options.include_signals
-            else None
-        )
+        signals = Signals(statistical=statistical, patterns=patterns, llm_judge=llm_judge)
 
-        evidence: Evidence | None = None
-        if req.options.include_evidence:
-            spans: list[EvidenceSpan] = []
-            if patterns is not None:
-                for m in patterns.matches:
-                    spans.append(
-                        EvidenceSpan(
-                            start=m.span[0],
-                            end=m.span[1],
-                            type=m.category,
-                            severity=m.severity,
-                            reason=f"{m.category}: {m.name}",
-                        )
+        spans: list[EvidenceSpan] = []
+        if patterns is not None:
+            for m in patterns.matches:
+                spans.append(
+                    EvidenceSpan(
+                        start=m.span[0],
+                        end=m.span[1],
+                        type=m.category,
+                        severity=m.severity,
+                        reason=f"{m.category}: {m.name}",
                     )
-            # Sentence-level spans: locate every flagged sentence (AI-likeness
-            # >= 0.35) in the original text and emit a span so the UI can paint
-            # a soft per-sentence background underneath any phrase highlights.
-            if llm_judge and llm_judge.sentence_scores:
-                cursor = 0
-                for s in llm_judge.sentence_scores:
-                    if s.score < 0.35:
-                        continue
-                    idx = text.find(s.text, cursor)
+                )
+        # Sentence-level spans: locate every flagged sentence (AI-likeness
+        # >= 0.35) in the original text and emit a span so the UI can paint
+        # a soft per-sentence background underneath any phrase highlights.
+        if llm_judge and llm_judge.sentence_scores:
+            cursor = 0
+            for s in llm_judge.sentence_scores:
+                if s.score < 0.35:
+                    continue
+                idx = text.find(s.text, cursor)
+                if idx < 0:
+                    idx = text.find(s.text)
                     if idx < 0:
-                        idx = text.find(s.text)
-                        if idx < 0:
-                            continue
-                    end = idx + len(s.text)
-                    cursor = end
-                    severity: str = (
-                        "high" if s.score >= 0.7
-                        else "medium" if s.score >= 0.5
-                        else "low"
+                        continue
+                end = idx + len(s.text)
+                cursor = end
+                severity: str = (
+                    "high" if s.score >= 0.7
+                    else "medium" if s.score >= 0.5
+                    else "low"
+                )
+                spans.append(
+                    EvidenceSpan(
+                        start=idx,
+                        end=end,
+                        type="sentence_ai",
+                        severity=severity,  # type: ignore[arg-type]
+                        reason=s.reason or f"sentence AI-likeness {round(s.score * 100)}%",
                     )
-                    spans.append(
-                        EvidenceSpan(
-                            start=idx,
-                            end=end,
-                            type="sentence_ai",
-                            severity=severity,  # type: ignore[arg-type]
-                            reason=s.reason or f"sentence AI-likeness {round(s.score * 100)}%",
-                        )
-                    )
-            evidence = Evidence(spans=spans)
-
-        rubric_scores = (
-            llm_judge.rubric_scores
-            if (req.options.include_rubric_scores and llm_judge and llm_judge.rubric_scores)
-            else None
-        )
+                )
+        evidence = Evidence(spans=spans)
 
         response = DetectionResponse(
             id=uuid.uuid4(),
             created_at=datetime.now(UTC),
             result=result,
             signals=signals,
-            rubric_scores=rubric_scores,
+            rubric_scores=llm_judge.rubric_scores,
             evidence=evidence,
             request=RequestDetails(
                 text_hash=f"sha256:{text_hash}",
@@ -201,14 +201,17 @@ class Orchestrator:
             ),
         )
 
-        payload = response.model_dump_json()
-        await self.cache.setex(result_key, self.settings.cache_ttl_result, payload)
-        if idempotency_key:
-            await self.cache.setex(
-                self._idempotency_key(idempotency_key),
-                self.settings.cache_ttl_idempotency,
-                payload,
-            )
+        # A partly failed judge must not stick: the next request should try again.
+        # Without an API key the "error" is permanent, so caching is fine.
+        if llm_judge.error is None or not self.settings.openrouter_api_key:
+            payload = response.model_dump_json()
+            await self.cache.setex(result_key, self.settings.cache_ttl_result, payload)
+            if idempotency_key:
+                await self.cache.setex(
+                    self._idempotency_key(idempotency_key),
+                    self.settings.cache_ttl_idempotency,
+                    payload,
+                )
 
         # Persist detection_id → trace_id so /v1/feedback can record the user
         # label as a Langfuse score on the original trace. Only useful when
@@ -242,6 +245,19 @@ class Orchestrator:
                 },
                 metadata={"response_id": str(response.id)},
             )
+        return self._apply_options(response, req.options)
+
+    @staticmethod
+    def _apply_options(
+        response: DetectionResponse, options: DetectionOptions
+    ) -> DetectionResponse:
+        """Cached results are complete; each caller gets only the parts it asked for."""
+        if not options.include_signals:
+            response.signals = None
+        if not options.include_evidence:
+            response.evidence = None
+        if not options.include_rubric_scores:
+            response.rubric_scores = None
         return response
 
     @staticmethod

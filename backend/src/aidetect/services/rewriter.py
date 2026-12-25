@@ -12,9 +12,12 @@ Pipeline:
   4. Call OpenRouter, parse strict-JSON output.
   5. Audit: re-run detection on the rewritten text.
   6. If still above target and we have iterations left → repeat step 3.
+  7. Return the checked rewrite with the lowest AI-probability, not simply the
+     last one. No checked rewrite within the deadline is an error.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -44,11 +47,13 @@ from aidetect.schemas.rewrite import (
 )
 from aidetect.services.observability import get_observer
 from aidetect.services.orchestrator import Orchestrator
+from aidetect.services.signals.llm_judge import JudgeUnavailableError
 
 logger = logging.getLogger(__name__)
 
 _PROMPTS_PATH_TPL = Path(__file__).resolve().parents[1] / "rubric" / "{ver}" / "prompts.yaml"
 _REWRITE_TIMEOUT = 45.0
+_DEADLINE_SEC = 80.0  # whole rewrite, checks included; the UI gives up after 90 s
 _TOP_N_SENTENCES = 6
 
 
@@ -185,7 +190,7 @@ def _build_user_prompt(
 @tenacity.retry(
     wait=tenacity.wait_exponential(multiplier=1, min=1, max=4),
     stop=tenacity.stop_after_attempt(2),
-    retry=tenacity.retry_if_exception_type((httpx.NetworkError, httpx.TimeoutException)),
+    retry=tenacity.retry_if_exception_type(httpx.NetworkError),
     reraise=True,
 )
 async def _call_rewriter(
@@ -196,8 +201,9 @@ async def _call_rewriter(
 ) -> dict[str, Any]:
     body = {
         "model": model,
-        "temperature": 0.5,
-        "max_tokens": 4000,
+        # Reasoning tokens count towards max_tokens, so keep effort low and leave room.
+        "max_tokens": 8000,
+        "reasoning": {"effort": "low"},
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -229,7 +235,10 @@ def _parse_content(content: str) -> dict[str, Any]:
         s = s.strip()
         if s.endswith("```"):
             s = s[:-3].strip()
-    return json.loads(s)
+    parsed = json.loads(s)
+    if not isinstance(parsed, dict):
+        raise TypeError("reply is not a JSON object")
+    return parsed
 
 
 def _verdict_from_detection(det: DetectionResponse) -> str:
@@ -266,10 +275,13 @@ def _end_gen(
         generation.end(**kwargs)
 
 
-async def _detect(orchestrator: Orchestrator, text: str, mode: str) -> DetectionResponse:
+async def _detect(
+    orchestrator: Orchestrator, text: str, mode: str, language: str
+) -> DetectionResponse:
     req = DetectionRequest(
         text=text,
         mode=mode,  # type: ignore[arg-type]
+        language=language,
         options={  # type: ignore[arg-type]
             "include_signals": True,
             "include_evidence": False,
@@ -287,6 +299,7 @@ class Rewriter:
 
     async def rewrite(self, req: RewriteRequest) -> RewriteResponse:
         started = time.perf_counter()
+        deadline = asyncio.get_running_loop().time() + _DEADLINE_SEC
         if not self.settings.openrouter_api_key:
             raise RuntimeError("OPENROUTER_API_KEY is not configured")
 
@@ -298,7 +311,7 @@ class Rewriter:
                 f"rubric/{self.settings.rubric_version}/prompts.yaml has no 'rewrite' section"
             )
 
-        model = self.settings.model_for_mode(req.mode)
+        model = self.settings.llm_rewriter_model
         voice_block = voices.get(req.options.voice or "", "") if req.options.voice else ""
         preserve_note = ", ".join(req.options.preserve)
 
@@ -315,7 +328,7 @@ class Rewriter:
             max_iterations=req.options.max_iterations,
         )
 
-        before_det = await _detect(self.orchestrator, req.text, req.mode)
+        before_det = await _detect(self.orchestrator, req.text, req.mode, req.language)
         iterations: list[IterationDiagnostic] = [
             IterationDiagnostic(
                 index=0,
@@ -350,6 +363,10 @@ class Rewriter:
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         all_changes: list[str] = []
         preserved_note_out: str | None = None
+        best_text = req.text
+        best_det: DetectionResponse | None = None
+        best_changes: list[str] = []
+        best_preserved_note: str | None = None
 
         for i in range(1, req.options.max_iterations + 1):
             placeholders_text, saved = _strip_code_blocks_placeholders(current_text)
@@ -377,7 +394,8 @@ class Rewriter:
                 generation = None
 
             try:
-                raw = await _call_rewriter(self.settings, model, system_prompt, user_prompt)
+                async with asyncio.timeout_at(deadline):
+                    raw = await _call_rewriter(self.settings, model, system_prompt, user_prompt)
             except httpx.HTTPStatusError as exc:
                 logger.warning(
                     "[rewriter] HTTP %s: %s",
@@ -387,8 +405,8 @@ class Rewriter:
                 _end_gen(generation, output=None, level="ERROR",
                          status_message=f"HTTP {exc.response.status_code}")
                 break
-            except httpx.HTTPError as exc:
-                logger.warning("[rewriter] network error: %s", exc)
+            except (httpx.HTTPError, json.JSONDecodeError, TimeoutError) as exc:
+                logger.warning("[rewriter] network error: %r", exc)
                 _end_gen(generation, output=None, level="ERROR",
                          status_message=exc.__class__.__name__)
                 break
@@ -396,14 +414,14 @@ class Rewriter:
             try:
                 content = raw["choices"][0]["message"]["content"]
                 parsed = _parse_content(content)
-            except (KeyError, IndexError, json.JSONDecodeError, TypeError) as exc:
+            except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
                 logger.warning("[rewriter] unparsable: %s", exc)
                 _end_gen(generation, output=None, level="ERROR",
                          status_message=f"unparsable: {exc.__class__.__name__}")
                 break
 
-            new_with_placeholders = parsed.get("rewritten_text") or ""
-            if not new_with_placeholders.strip():
+            new_with_placeholders = parsed.get("rewritten_text")
+            if not isinstance(new_with_placeholders, str) or not new_with_placeholders.strip():
                 _end_gen(generation, output=parsed, level="WARNING",
                          status_message="empty rewritten_text")
                 break
@@ -423,7 +441,14 @@ class Rewriter:
                     iter_usage[k] = v
             _end_gen(generation, output=parsed, usage=iter_usage or None)
 
-            audit_det = await _detect(self.orchestrator, new_text, req.mode)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    audit_det = await _detect(
+                        self.orchestrator, new_text, req.mode, req.language
+                    )
+            except (JudgeUnavailableError, TimeoutError) as exc:
+                logger.warning("[rewriter] rewrite %d could not be checked: %r", i, exc)
+                break
             iterations.append(
                 IterationDiagnostic(
                     index=i,
@@ -437,11 +462,20 @@ class Rewriter:
 
             current_text = new_text
             current_det = audit_det
+            if (
+                best_det is None
+                or audit_det.result.ai_probability < best_det.result.ai_probability
+            ):
+                best_text, best_det = new_text, audit_det
+                best_changes = list(all_changes)
+                best_preserved_note = preserved_note_out
 
             if audit_det.result.ai_probability <= req.options.target_ai_probability:
                 break
 
-        after_block: DetectionResultBlock = current_det.result
+        if best_det is None:
+            raise RuntimeError("The rewrite could not be completed. Please try again in a minute.")
+        after_block: DetectionResultBlock = best_det.result
         target_reached = after_block.ai_probability <= req.options.target_ai_probability
 
         # Finalise the rewrite trace with before/after metrics. The Langfuse UI
@@ -466,9 +500,9 @@ class Rewriter:
         return RewriteResponse(
             id=uuid.uuid4(),
             created_at=datetime.now(UTC),
-            rewritten_text=current_text,
-            changes=all_changes,
-            preserved_note=preserved_note_out,
+            rewritten_text=best_text,
+            changes=best_changes,
+            preserved_note=best_preserved_note,
             before=before_block,
             after=after_block,
             iterations=iterations,
