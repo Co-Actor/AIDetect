@@ -29,6 +29,10 @@ from aidetect.services.signals.llm_judge import compute_llm_judge
 from aidetect.services.signals.patterns import compute_patterns
 from aidetect.services.signals.statistical import compute_statistical
 
+# AI-likeness from which a sentence is marked. The sentence prompt then marked 70% of AI
+# and 29% of human English sentences (December 2026).
+SENTENCE_FLAG_CUTOFF = 0.6
+
 
 def _detect_language(text: str) -> str | None:
     try:
@@ -149,12 +153,11 @@ class Orchestrator:
                 )
         # Sentence-level spans: locate every flagged sentence in the original
         # text and emit a span so the UI can paint a soft per-sentence
-        # background underneath any phrase highlights. At 0.6 the sentence
-        # prompt marked 70% of AI and 29% of human English sentences (Dec 2026).
+        # background underneath any phrase highlights.
         if llm_judge and llm_judge.sentence_scores:
             cursor = 0
             for s in llm_judge.sentence_scores:
-                if s.score < 0.6:
+                if s.score < SENTENCE_FLAG_CUTOFF:
                     continue
                 idx = text.find(s.text, cursor)
                 if idx < 0:

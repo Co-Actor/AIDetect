@@ -3,16 +3,12 @@
 Pipeline:
   1. Run /v1/detections logic to score the input (Layer A + B + C).
   2. If already below target — return as-is.
-  3. Build a rewrite prompt that bundles:
-       - the original text
-       - the matched banned phrases + their suggestions
-       - the top-N AI-like sentences with reasons (from sentence-level judge)
-       - the requested voice preset
-       - the "preserve" list (facts / numbers / code / urls)
-  4. Call OpenRouter, parse strict-JSON output.
-  5. Audit: re-run detection on the rewritten text.
-  6. If still above target and we have iterations left → repeat step 3.
-  7. Return the checked rewrite with the lowest AI-probability, not simply the
+  3. One call takes bare notes from the text, a second one writes from the notes
+     alone. Code, commands and links travel as placeholders.
+  4. Check in code that nothing was lost, then re-run detection on the new text.
+  5. If still above target and we have iterations left → reword or remove only the
+     sentences that stand out, then repeat step 4.
+  6. Return the checked rewrite with the lowest AI-probability, not simply the
      last one. No checked rewrite within the deadline is an error.
 """
 from __future__ import annotations
@@ -22,9 +18,9 @@ import contextlib
 import hashlib
 import json
 import logging
-import re
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,10 +42,23 @@ from aidetect.schemas.rewrite import (
     RewriteUsage,
 )
 from aidetect.services.observability import get_observer
-from aidetect.services.orchestrator import Orchestrator
+from aidetect.services.orchestrator import SENTENCE_FLAG_CUTOFF, Orchestrator
+from aidetect.services.rewrite_text import (
+    Facts,
+    Losses,
+    Sentence,
+    apply_edits,
+    find_facts,
+    find_losses,
+    locate,
+    protect,
+    restore,
+)
 from aidetect.services.signals.llm_judge import (
     JudgeUnavailableError,
     TextRefusedError,
+    _select_sentences,
+    _split_sentences,
     is_refusal,
 )
 
@@ -58,6 +67,8 @@ logger = logging.getLogger(__name__)
 _PROMPTS_PATH_TPL = Path(__file__).resolve().parents[1] / "rubric" / "{ver}" / "prompts.yaml"
 _REWRITE_TIMEOUT = 45.0
 _DEADLINE_SEC = 80.0  # whole rewrite, checks included; the UI gives up after 90 s
+_LENGTH_RATIO = 0.85  # people say the same in fewer words
+_MIN_FIXES = 3  # a text can read as AI although few single sentences do
 _DEFAULT_TARGET = 0.49  # just under the 0.5 verdict cut-off
 # Russian AI texts score lower: from 0.27, while 74 texts by people stayed at 0.10 or less
 # (December 2026). The page offers a rewrite from the same 0.30.
@@ -76,70 +87,42 @@ def _load_rewrite_prompts(version: str) -> dict[str, Any]:
     return data.get("rewrite") or {}
 
 
-def _rewrite_schema() -> dict[str, Any]:
+def _schema(name: str, properties: dict[str, Any]) -> dict[str, Any]:
     return {
-        "name": "rewriter",
+        "name": name,
         "strict": True,
         "schema": {
             "type": "object",
-            "properties": {
-                # Generated in this order: the text is written from the notes.
-                "notes": {"type": "array", "items": {"type": "string"}},
-                "rewritten_text": {"type": "string"},
-                "changes": {"type": "array", "items": {"type": "string"}},
-                "preserved": {"type": "string"},
-            },
-            "required": ["notes", "rewritten_text", "changes", "preserved"],
+            "properties": properties,
+            "required": list(properties),
             "additionalProperties": False,
         },
     }
 
 
-def _strip_code_blocks_placeholders(text: str) -> tuple[str, list[tuple[str, str]]]:
-    """Replace fenced code, inline code and URLs with placeholders.
-
-    The LLM is told to keep placeholders verbatim, and we restore them
-    after the rewrite. This guarantees code / links survive untouched.
-    """
-    saved: list[tuple[str, str]] = []
-
-    def _save(prefix: str, content: str) -> str:
-        token = f"__AIDETECT_{prefix}_{len(saved)}__"
-        saved.append((token, content))
-        return token
-
-    s = text
-    s = re.sub(r"```[\s\S]*?```", lambda m: _save("CODE", m.group(0)), s)
-    s = re.sub(r"`[^`\n]+`", lambda m: _save("INLINE", m.group(0)), s)
-    s = re.sub(r"https?://\S+", lambda m: _save("URL", m.group(0)), s)
-    return s, saved
-
-
-def _restore_placeholders(text: str, saved: list[tuple[str, str]]) -> str:
-    out = text
-    for token, content in saved:
-        out = out.replace(token, content)
-    return out
+_NOTES_SCHEMA = _schema(
+    "notes",
+    {"notes": {"type": "array", "items": {"type": "string"}}, "register": {"type": "string"}},
+)
+_POST_SCHEMA = _schema("post", {"text": {"type": "string"}})
+_EDITS_SCHEMA = _schema(
+    "edits",
+    {
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"i": {"type": "integer"}, "text": {"type": "string"}},
+                "required": ["i", "text"],
+                "additionalProperties": False,
+            },
+        }
+    },
+)
 
 
-def _build_user_prompt(
-    text_with_placeholders: str,
-    detection: DetectionResponse,
-    voice_block: str,
-    preserve_note: str,
-    custom_voice: str | None,
-) -> str:
-    judge = detection.signals.llm_judge if detection.signals else None
-    parts = [
-        f"The reader's reason: {(judge and judge.summary) or 'not given'}",
-        f"Keep unchanged: {preserve_note}",
-    ]
-    if voice_block:
-        parts.append(f"Target voice:\n{voice_block.strip()}")
-    if custom_voice:
-        parts.append(f"Guidance from the author:\n{custom_voice.strip()}")
-    parts.append(f"=== SOURCE ===\n{text_with_placeholders}\n=== END ===")
-    return "\n\n".join(parts)
+class _StepFailedError(Exception):
+    """A rewriter call gave nothing usable."""
 
 
 @tenacity.retry(
@@ -153,6 +136,7 @@ async def _call_rewriter(
     model: str,
     system_prompt: str,
     user_prompt: str,
+    schema: dict[str, Any],
 ) -> dict[str, Any]:
     body = {
         "model": model,
@@ -163,7 +147,7 @@ async def _call_rewriter(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "response_format": {"type": "json_schema", "json_schema": _rewrite_schema()},
+        "response_format": {"type": "json_schema", "json_schema": schema},
     }
     headers = {
         "Authorization": f"Bearer {settings.openrouter_api_key}",
@@ -247,6 +231,157 @@ async def _detect(
     return await orchestrator.run(req, idempotency_key=None)
 
 
+def _guidance(req: RewriteRequest, voices: dict[str, str]) -> str:
+    parts = []
+    if voice := voices.get(req.options.voice or "", "").strip():
+        parts.append(f"Target voice:\n{voice}")
+    if req.custom_voice_instructions:
+        parts.append(f"Guidance from the author:\n{req.custom_voice_instructions.strip()}")
+    return "".join(f"{part}\n\n" for part in parts)
+
+
+def _sentences_to_fix(text: str, det: DetectionResponse) -> list[tuple[Sentence, str | None]]:
+    """The flagged sentences with reasons, at least three; all of them without highlights."""
+    judge = det.signals.llm_judge if det.signals else None
+    scores = (judge and judge.sentence_scores) or []
+    if not scores:  # fast mode, or the highlights failed
+        return [(s, None) for s in locate(text, _select_sentences(_split_sentences(text)))]
+    by_index = {s.index: s for s in scores}
+    found = sorted(locate(text, [s.text for s in scores]), key=lambda s: -by_index[s.index].score)
+    flagged = sum(by_index[s.index].score >= SENTENCE_FLAG_CUTOFF for s in found)
+    chosen = sorted(found[: max(flagged, _MIN_FIXES)], key=lambda s: s.start)
+    return [(s, by_index[s.index].reason) for s in chosen]
+
+
+@dataclass
+class _Draft:
+    text: str
+    detection: DetectionResponse
+    losses: Losses
+    changes: list[str]
+
+    @property
+    def rank(self) -> tuple[bool, float]:
+        """A lost number outweighs any score."""
+        return bool(self.losses.numbers), self.detection.result.ai_probability
+
+
+class _Run:
+    """The model calls of one rewrite, sharing the deadline, the trace and the usage."""
+
+    def __init__(
+        self, settings: Settings, prompts: dict[str, Any], trace: Any, deadline: float
+    ) -> None:
+        self.settings = settings
+        self.prompts = prompts
+        self.trace = trace
+        self.deadline = deadline
+        self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    async def ask(self, step: str, user_prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        model = self.settings.llm_rewriter_model
+        system_prompt = self.prompts[step].strip()
+        generation: Any = None
+        with contextlib.suppress(Exception):
+            generation = self.trace.generation(
+                name=f"rewriter.{step}",
+                model=model,
+                input={"system": system_prompt, "user": user_prompt},
+            )
+        try:
+            async with asyncio.timeout_at(self.deadline):
+                raw = await _call_rewriter(
+                    self.settings, model, system_prompt, user_prompt, schema
+                )
+            if is_refusal(raw):
+                raise TextRefusedError("refused by the rewriter model")
+            parsed = _parse_content(raw["choices"][0]["message"]["content"])
+        except TextRefusedError:
+            _end_gen(generation, output=None, level="ERROR", status_message="refused by the model")
+            raise
+        except (
+            httpx.HTTPError, TimeoutError, KeyError, IndexError, TypeError, AttributeError,
+            json.JSONDecodeError,
+        ) as exc:
+            _end_gen(
+                generation, output=None, level="ERROR", status_message=exc.__class__.__name__
+            )
+            raise _StepFailedError(f"{step}: {exc!r}") from exc
+
+        usage = {
+            k: v for k in self.usage if isinstance(v := (raw.get("usage") or {}).get(k), int)
+        }
+        for k, v in usage.items():
+            self.usage[k] += v
+        _end_gen(generation, output=parsed, usage=usage or None)
+        return parsed
+
+    async def write_from_notes(self, source: str, facts: Facts, keep: str, guidance: str) -> str:
+        """Two calls, so that the one that writes cannot copy the source."""
+        text, saved = protect(source)
+        inline = {content for _, content in saved}  # already listed as placeholders
+        listed = [fact for fact in facts.listed if fact not in inline]
+        must = "; ".join([*(token for token, _ in saved), *listed]) or "nothing special"
+        reply = await self.ask(
+            "notes",
+            f"Keep: {keep}\nMust be in the notes, each with what it refers to: {must}\n\n"
+            f"=== POST ===\n{text}\n=== END ===",
+            _NOTES_SCHEMA,
+        )
+        notes = [n for n in reply.get("notes") or [] if isinstance(n, str) and n.strip()]
+        if not notes:
+            raise _StepFailedError("notes: empty")
+        lines = "\n".join(f"- {n}" for n in notes)
+        reply = await self.ask(
+            "write",
+            f"{guidance}How the author writes: {reply.get('register') or 'not given'}\n"
+            f"Length: about {max(20, round(len(text.split()) * _LENGTH_RATIO))} words, "
+            f"shorter is fine.\n\n=== NOTES ===\n{lines}\n=== END ===",
+            _POST_SCHEMA,
+        )
+        written = reply.get("text")
+        if not isinstance(written, str) or not written.strip():
+            raise _StepFailedError("write: empty")
+        return restore(written, saved)
+
+    async def fix_sentences(self, draft: _Draft, guidance: str) -> tuple[str, list[str]]:
+        """Reword or remove only the sentences that stand out; returns the text and changes."""
+        judge = draft.detection.signals.llm_judge if draft.detection.signals else None
+        todo = _sentences_to_fix(draft.text, draft.detection)
+        listed = "\n".join(
+            f"{s.index}. {s.text}" + (f"\n   reason: {reason}" if reason else "")
+            for s, reason in todo
+        )
+        missing = [*draft.losses.numbers, *draft.losses.names]
+        lost = f"\n\nLOST FACTS: {'; '.join(missing)}" if missing else ""
+        reply = await self.ask(
+            "fix",
+            f"{guidance}The reader's reason: {(judge and judge.summary) or 'not given'}\n\n"
+            f"=== POST ===\n{draft.text}\n=== END ===\n\n"
+            f"SENTENCES TO REPLACE:\n{listed}{lost}",
+            _EDITS_SCHEMA,
+        )
+        known = {s.index for s, _ in todo}
+        edits = {
+            e["i"]: e["text"]
+            for e in reply.get("edits") or []
+            if isinstance(e, dict) and e.get("i") in known and isinstance(e.get("text"), str)
+        }
+        text = apply_edits(draft.text, [s for s, _ in todo], edits)
+        if not edits or not text:
+            raise _StepFailedError("fix: no usable edits")
+        removed = sum(not new.strip() for new in edits.values())
+        changes = [
+            f"{done} {count} sentence{'' if count == 1 else 's'} that {why}"
+            for done, count, why in (
+                ("Reworded", len(edits) - removed, "stood out"),
+                ("Removed", removed, "added nothing"),
+            )
+            if count
+        ]
+        return text, changes
+
+
 class Rewriter:
     def __init__(self, settings: Settings, orchestrator: Orchestrator) -> None:
         self.settings = settings
@@ -259,16 +394,13 @@ class Rewriter:
             raise RuntimeError("OPENROUTER_API_KEY is not configured")
 
         prompts = _load_rewrite_prompts(self.settings.rubric_version)
-        system_prompt: str = (prompts.get("system") or "").strip()
-        voices: dict[str, str] = prompts.get("voices") or {}
-        if not system_prompt:
+        if not all(prompts.get(step) for step in ("notes", "write", "fix")):
             raise RuntimeError(
                 f"rubric/{self.settings.rubric_version}/prompts.yaml has no 'rewrite' section"
             )
 
         model = self.settings.llm_rewriter_model
-        voice_block = voices.get(req.options.voice or "", "") if req.options.voice else ""
-        preserve_note = ", ".join(req.options.preserve)
+        guidance = _guidance(req, prompts.get("voices") or {})
 
         # Single Langfuse trace per /v1/rewrite — every iteration's OpenRouter
         # call attaches a nested generation, and we record before/after
@@ -316,102 +448,33 @@ class Rewriter:
                 severity=before_block.severity,
             )
 
-        current_text = req.text
-        current_det = before_det
-        usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        all_changes: list[str] = []
-        preserved_note_out: str | None = None
-        best_text = req.text
-        best_det: DetectionResponse | None = None
-        best_changes: list[str] = []
-        best_preserved_note: str | None = None
+        run = _Run(self.settings, prompts, trace, deadline)
+        facts = find_facts(req.text, before_det.request.language_detected)
+        best: _Draft | None = None
+        current: _Draft | None = None
 
         for i in range(1, req.options.max_iterations + 1):
-            placeholders_text, saved = _strip_code_blocks_placeholders(current_text)
-            user_prompt = _build_user_prompt(
-                placeholders_text,
-                current_det,
-                voice_block,
-                preserve_note,
-                req.custom_voice_instructions,
-            )
-
-            generation: Any = None
             try:
-                generation = trace.generation(
-                    name=f"rewriter.iter_{i}",
-                    model=model,
-                    input={"system": system_prompt, "user": user_prompt},
-                    metadata={
-                        "iteration": i,
-                        "current_ai_probability": current_det.result.ai_probability,
-                        "target": target,
-                    },
-                )
-            except Exception:
-                generation = None
-
-            try:
-                async with asyncio.timeout_at(deadline):
-                    raw = await _call_rewriter(self.settings, model, system_prompt, user_prompt)
-            except httpx.HTTPStatusError as exc:
-                logger.warning(
-                    "[rewriter] HTTP %s: %s",
-                    exc.response.status_code,
-                    exc.response.text[:300],
-                )
-                _end_gen(generation, output=None, level="ERROR",
-                         status_message=f"HTTP {exc.response.status_code}")
-                break
-            except (httpx.HTTPError, json.JSONDecodeError, TimeoutError) as exc:
-                logger.warning("[rewriter] network error: %r", exc)
-                _end_gen(generation, output=None, level="ERROR",
-                         status_message=exc.__class__.__name__)
-                break
-
-            try:
-                if is_refusal(raw):
-                    _end_gen(generation, output=None, level="ERROR",
-                             status_message="refused by the model")
-                    if best_det is None:
-                        raise TextRefusedError("refused by the rewriter model")
-                    break
-                content = raw["choices"][0]["message"]["content"]
-                parsed = _parse_content(content)
-            except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
-                logger.warning("[rewriter] unparsable: %s", exc)
-                _end_gen(generation, output=None, level="ERROR",
-                         status_message=f"unparsable: {exc.__class__.__name__}")
-                break
-
-            new_with_placeholders = parsed.get("rewritten_text")
-            if not isinstance(new_with_placeholders, str) or not new_with_placeholders.strip():
-                _end_gen(generation, output=parsed, level="WARNING",
-                         status_message="empty rewritten_text")
-                break
-            new_text = _restore_placeholders(new_with_placeholders, saved)
-
-            ch = parsed.get("changes")
-            if isinstance(ch, list):
-                all_changes.extend(str(c) for c in ch[:6])
-            preserved_note_out = parsed.get("preserved") or preserved_note_out
-
-            usage = raw.get("usage") or {}
-            iter_usage: dict[str, int] = {}
-            for k in usage_total:
-                v = usage.get(k)
-                if isinstance(v, int):
-                    usage_total[k] += v
-                    iter_usage[k] = v
-            _end_gen(generation, output=parsed, usage=iter_usage or None)
-
-            try:
-                async with asyncio.timeout_at(deadline):
-                    audit_det = await _detect(
-                        self.orchestrator, new_text, req.mode, req.language
+                if current is None:
+                    text = await run.write_from_notes(
+                        req.text, facts, ", ".join(req.options.preserve), guidance
                     )
-            except (JudgeUnavailableError, TimeoutError) as exc:
-                logger.warning("[rewriter] rewrite %d could not be checked: %r", i, exc)
+                    changes = ["Rewritten from notes, with its own order and sentences"]
+                else:
+                    text, fixes = await run.fix_sentences(current, guidance)
+                    changes = [*current.changes, *fixes]
+                losses = find_losses(facts, req.text, text)
+                if losses.broken:  # never hand out a text with damaged code or links
+                    logger.warning("[rewriter] draft %d damaged code or links", i)
+                    continue
+                async with asyncio.timeout_at(deadline):
+                    audit_det = await _detect(self.orchestrator, text, req.mode, req.language)
+            except TextRefusedError:
+                if best is None:
+                    raise
+                break
+            except (_StepFailedError, JudgeUnavailableError, TimeoutError) as exc:
+                logger.warning("[rewriter] draft %d failed: %r", i, exc)
                 break
             iterations.append(
                 IterationDiagnostic(
@@ -423,24 +486,17 @@ class Rewriter:
                             else None),
                 )
             )
-
-            current_text = new_text
-            current_det = audit_det
-            if (
-                best_det is None
-                or audit_det.result.ai_probability < best_det.result.ai_probability
-            ):
-                best_text, best_det = new_text, audit_det
-                best_changes = list(all_changes)
-                best_preserved_note = preserved_note_out
-
-            if audit_det.result.ai_probability <= target:
+            current = _Draft(text, audit_det, losses, changes)
+            if best is None or current.rank < best.rank:
+                best = current
+            if audit_det.result.ai_probability <= target and not losses.numbers:
                 break
 
-        if best_det is None:
+        if best is None:
             raise RuntimeError("The rewrite could not be completed. Please try again in a minute.")
-        after_block: DetectionResultBlock = best_det.result
+        after_block: DetectionResultBlock = best.detection.result
         target_reached = after_block.ai_probability <= target
+        missing = [*best.losses.numbers, *best.losses.names]
 
         # Finalise the rewrite trace with before/after metrics. The Langfuse UI
         # surfaces this on the trace card so we can scan effectiveness across
@@ -457,16 +513,20 @@ class Rewriter:
                 },
                 metadata={
                     "duration_ms": int((time.perf_counter() - started) * 1000),
-                    "total_tokens": usage_total.get("total_tokens", 0),
+                    "total_tokens": run.usage["total_tokens"],
                 },
             )
 
         return RewriteResponse(
             id=uuid.uuid4(),
             created_at=datetime.now(UTC),
-            rewritten_text=best_text,
-            changes=best_changes,
-            preserved_note=best_preserved_note,
+            rewritten_text=best.text,
+            changes=best.changes,
+            preserved_note=(
+                f"Everything except: {', '.join(missing)} (not found in the new text, please check)"
+                if missing
+                else "All names, numbers, links and code found in the source"
+            ),
             before=before_block,
             after=after_block,
             iterations=iterations,
@@ -474,6 +534,6 @@ class Rewriter:
             voice=req.options.voice,
             model=model,
             duration_ms=int((time.perf_counter() - started) * 1000),
-            usage=RewriteUsage(**usage_total),
+            usage=RewriteUsage(**run.usage),
             severity=after_block.severity,
         )

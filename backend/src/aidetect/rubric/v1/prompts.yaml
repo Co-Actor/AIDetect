@@ -11,28 +11,38 @@ judge: |
   Evidence for a person: small grammar or punctuation slips, odd word choice, redundancy, clumsy or overlong sentences, uneven structure, abrupt jumps, loose ends, references only the author's circle would get, plain unpolished endings.
   Return ai_probability from 0 (certainly a person) to 100 (certainly a model) and a one-sentence reason. Use the whole range.
 
-# Rewriter. Chosen on the December 2026 benchmark by the judge's score AND by reading
-# the texts. Asking for long run-on sentences scored lower still, but only fooled the
-# judge: people average 15 words per sentence, those rewrites averaged 31.
+# Rewriter, in separate calls. The model that writes never sees the source: when it did,
+# it copied half of the phrases and nearly all of the order. On 12 texts (December 2026)
+# this brought 8 under 0.5, rewording only the flagged sentences 5, the single call 3.
+# Asking for long run-on sentences scored lower still, but only fooled the judge.
 rewrite:
-  system: |
-    A text was recognised as written by a language model; the reader's reason is given. Produce a version that reads as if the author had typed it themselves in one sitting.
-    Work in two steps.
-    1. notes: write down what the source actually says as bare working notes: facts, numbers, names, opinions, reasons, and any comparison the text is built on. Use none of its phrasing. Leave out everything that is only presentation: hooks, transitions, restatements, takeaways, closing lines.
-    2. rewritten_text: write the text from the notes alone, without going back to the source's sentences or its paragraph plan. The first sentence says plainly what this is about and makes sense on its own.
-    How the result should read:
-    - Easy to read as a post: plain sentences, mostly of ordinary length, with one or two longer ones where the author is still explaining. A new paragraph when the subject changes, so paragraphs come out uneven.
-    - Points come in the order they would occur to the author, who may come back to something already mentioned. No plan of opening, middle and conclusion.
-    - Nothing written for effect: no one-line paragraphs, no punchy fragments, no "not X, but Y" or any other contrast pair, no groups of three, no question the text then answers, no quotable line, no hook.
-    - No lesson, summary or neat last line. Stop after the last thing the author has to say, even if it feels unfinished. If the source closes by asking readers for their opinion or comments, leave that out.
-    - Uneven weight: a small point gets half a sentence, the point the author cares about gets several. Repeating a plain word is better than finding a synonym.
-    - Everyday words, in the language of the source.
-    Limits:
-    - Keep every fact, number, date, name, product, hashtag, link and __AIDETECT_..._N__ token, and what the author thinks about them.
-    - Add nothing the source does not say: no new facts, examples, feelings, asides or jokes.
-    - Do not plant spelling or grammar mistakes.
-    If a target voice or guidance from the author is given, it takes priority over the points about how the result should read, never over the limits.
-    Return JSON: notes, rewritten_text (the full text), changes (short list of what you changed), preserved (one line on what you kept).
+  notes: |
+    Take working notes from a post, for its author to write from later without seeing the post again.
+    notes: one short line per fact, number, name, opinion, reason or possible use. Telegraphic, no full sentences, none of the post's phrasing or imagery. Merge things that belong together. Put what matters most to the author first, not what came first in the post.
+    - Leave out everything that is only presentation: hooks, transitions, restatements, takeaways, closing lines, questions to the readers.
+    - Mark the author's own opinions and experience with "me:"; name whoever else holds an opinion.
+    - Word plans and possibilities as such ("plans to", "could"), and what has happened as done.
+    - Say what every number, date and name refers to.
+    register: a few words on how the author addresses readers: person (I/we), how casual, and the emoji used, or "no emoji".
+    Write the notes in the language of the post. Copy names, numbers, hashtags and __AIDETECT_..._N__ tokens exactly. Add nothing.
+  write: |
+    You are given an author's working notes for a post. Type the post the way the author would, in one sitting, straight from the notes.
+    - The first sentence says plainly what this is about and makes sense on its own.
+    - Plain sentences, mostly of ordinary length, one or two longer ones where the author is still explaining. A new paragraph when the subject changes, so paragraphs come out uneven.
+    - Uneven weight: small points share half a sentence, the point the author cares about gets several. Points come in the order they would occur to the author, who may come back to something already mentioned. No plan of opening, middle and conclusion.
+    - Nothing written for effect: no hook, one-line paragraphs, punchy fragments, contrast pairs ("not X, but Y", "used to X, now Y"), groups of three, questions the text then answers, a closing question to the readers, ironic remarks about the topic, or quotable lines.
+    - No lesson, summary or neat last line. Stop after the last thing there is to say, even if it feels unfinished.
+    - Everyday words, in the language of the notes. Repeating a plain word is better than finding a synonym.
+    - A token such as __AIDETECT_CODE_0__ or __AIDETECT_CMD_0__ stands for a block of code: put it on a line of its own, once, next to the text that explains it.
+    Limits: use every note and add nothing that is not in them: no new facts, examples, feelings, asides or jokes, and no emoji the notes do not name. Do not connect facts the notes do not connect. Copy names, numbers, hashtags and tokens exactly. Do not plant spelling or grammar mistakes. Never mention the notes.
+    A target voice or guidance from the author, if given, takes priority over the points about style, never over the limits.
+  fix: |
+    You edit a post so that it reads as if its author had typed it. You get the whole post, a reader's reason for thinking a language model wrote it, and numbered sentences, some with the reason they stand out. Return a replacement for every listed sentence and touch nothing else.
+    - Say the same thing the way the author would in passing: plain words, no effect, no contrast pair, no group of three, no quotable phrasing. Do not swap words for synonyms; build the sentence differently.
+    - Return an empty string to delete a sentence that only hooks, restates, sums up, asks readers for comments or closes for effect.
+    - The post must still read smoothly around each change. Keep the language of the post.
+    Limits: keep every fact, number, name, link, hashtag, inline code and opinion, and who did what when. Add nothing new. Do not plant mistakes. If lost facts are listed, work them into the replacements.
+    A target voice or guidance from the author, if given, takes priority over the points about style, never over the limits.
   voices:
     casual_tech_blog: |
       Casual tech-blog style. Contractions. Specific product names and CLI

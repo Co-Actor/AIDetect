@@ -18,6 +18,7 @@ _ORIGINAL_RU = (
     "ORIGINAL текст про то, как наша команда готовит большие релизы "
     "и почему это занимает так много времени."
 )
+_FROM_NOTES = "Rewritten from notes, with its own order and sentences"
 _REFUSED = "REFUSED"  # the rewriting model declines the text
 
 
@@ -26,7 +27,7 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
     """Run /v1/rewrite where each text's AI-likeness is looked up by its first word."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     cfg.get_settings.cache_clear()
-    seen: dict[str, list[str]] = {"judge": [], "rewriter": [], "prompts": []}
+    seen: dict[str, list[str]] = {"judge": [], "rewriter": [], "notes": [], "prompts": []}
 
     async def _run(
         ai_by_text: dict[str, float | None],
@@ -46,7 +47,11 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
 
         queue = list(drafts)
 
-        async def fake_rewriter(settings, model, system_prompt, user_prompt):
+        async def fake_rewriter(settings, model, system_prompt, user_prompt, schema):
+            if schema["name"] == "notes" and queue[0] not in ("HANG", _REFUSED):
+                seen["notes"].append(user_prompt)
+                reply = {"notes": ["a fact from the post"], "register": "plain, no emoji"}
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
             seen["rewriter"].append(model)
             seen["prompts"].append(user_prompt)
             draft = queue.pop(0)
@@ -57,10 +62,12 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
                 return {"choices": [{"finish_reason": "content_filter", "message": message}]}
             content = draft
             if draft is not None and draft[0] not in "[{":  # a plain draft, not a raw reply
-                changes = [f"made {draft.split()[0]}"]
-                content = json.dumps(
-                    {"rewritten_text": draft, "changes": changes, "preserved": ""}
+                reply = (
+                    {"edits": [{"i": 1, "text": draft}]}
+                    if schema["name"] == "edits"
+                    else {"text": draft}
                 )
+                content = json.dumps(reply)
             return {"choices": [{"message": {"content": content}}]}
 
         monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_judge)
@@ -91,7 +98,7 @@ async def test_returns_best_rewrite_not_the_last(run_rewrite) -> None:
     assert body["after"]["ai_probability"] == body["iterations"][1]["ai_probability"]
     assert body["after"]["ai_probability"] < body["iterations"][2]["ai_probability"]
     # Edits made only in the discarded draft must not be reported.
-    assert body["changes"] == ["made FIRST"]
+    assert body["changes"] == [_FROM_NOTES]
 
 
 @pytest.mark.asyncio
@@ -101,19 +108,21 @@ async def test_later_rewrite_wins_when_it_scores_better(run_rewrite) -> None:
         ["FIRST draft of the post.", "SECOND draft of the post."],
     )
     assert body["rewritten_text"].startswith("SECOND")
-    assert body["changes"] == ["made FIRST", "made SECOND"]
+    assert body["changes"] == [_FROM_NOTES, "Reworded 1 sentence that stood out"]
 
 
 @pytest.mark.asyncio
-async def test_each_round_gets_the_judge_reason_for_the_current_text(run_rewrite) -> None:
+async def test_the_writing_call_never_sees_the_source(run_rewrite) -> None:
+    """When it did, it copied half of the phrases and nearly all of the order."""
     _, seen = await run_rewrite(
         {"ORIGINAL": 0.9, "FIRST": 0.8, "SECOND": 0.1},
         ["FIRST draft of the post.", "SECOND draft of the post."],
     )
-    first, second = seen["prompts"]
-    assert "reason about ORIGINAL" in first and _ORIGINAL in first
-    assert "reason about FIRST" in second and "FIRST draft of the post." in second
-    assert "voice" not in first.lower()  # nothing was asked, so nothing is invented
+    write, fix = seen["prompts"]
+    assert _ORIGINAL in seen["notes"][0]
+    assert "a fact from the post" in write and "ORIGINAL" not in write
+    assert "reason about FIRST" in fix and "1. FIRST draft of the post." in fix
+    assert "voice" not in write.lower()  # nothing was asked, so nothing is invented
 
 
 @pytest.mark.asyncio
@@ -129,11 +138,51 @@ async def test_voice_and_author_guidance_reach_the_rewriter(run_rewrite) -> None
     assert "I never use exclamation marks." in seen["prompts"][0]
 
 
-def test_rewriter_writes_notes_before_the_text() -> None:
-    """Properties are generated in order: the text must come from the notes, not vice versa."""
-    schema = rewriter_module._rewrite_schema()["schema"]
-    assert list(schema["properties"])[:2] == ["notes", "rewritten_text"]
-    assert set(schema["required"]) == set(schema["properties"])
+@pytest.mark.asyncio
+async def test_inline_code_is_asked_for_once(run_rewrite) -> None:
+    """Listed both as a placeholder and by name, it came back twice: `this` (`this`)."""
+    _, seen = await run_rewrite(
+        {"ORIGINAL": 0.9, "FIRST": 0.1},
+        ["FIRST draft about __AIDETECT_INLINE_0__."],
+        text="ORIGINAL text about `this` in 2024.",
+        max_iterations=1,
+    )
+    assert "`this`" not in seen["notes"][0]
+    assert "__AIDETECT_INLINE_0__; 2024" in seen["notes"][0]
+
+
+@pytest.mark.asyncio
+async def test_a_draft_that_lost_a_number_is_not_preferred(run_rewrite) -> None:
+    body, seen = await run_rewrite(
+        {"ORIGINAL": 0.9, "FIRST": 0.1, "SECOND": 0.4},
+        ["FIRST draft without it.", "SECOND draft: 45% faster."],
+        text="ORIGINAL text: the release got 45% faster.",
+        target_ai_probability=0.3,
+    )
+    assert "LOST FACTS: 45" in seen["prompts"][1]  # a good score alone does not end the work
+    assert body["rewritten_text"] == "SECOND draft: 45% faster."
+    assert "45" not in body["preserved_note"]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_number_is_reported(run_rewrite) -> None:
+    body, _ = await run_rewrite(
+        {"ORIGINAL": 0.9, "FIRST": 0.1},
+        ["FIRST draft without it."],
+        text="ORIGINAL text: the release got 45% faster.",
+        max_iterations=1,
+    )
+    assert "Everything except: 45" in body["preserved_note"]
+
+
+@pytest.mark.asyncio
+async def test_a_draft_with_a_lost_link_is_never_returned(run_rewrite) -> None:
+    source = "ORIGINAL text, details at https://example.com/a?b=1."
+    drafts = ["FIRST draft without the link.", "SECOND draft, see __AIDETECT_URL_0__."]
+    scores = {"ORIGINAL": 0.9, "FIRST": 0.1, "SECOND": 0.6}
+    body, _ = await run_rewrite(scores, drafts, text=source)
+    assert body["rewritten_text"] == "SECOND draft, see https://example.com/a?b=1."
+    await run_rewrite(scores, drafts[:1], text=source, max_iterations=1, status=503)
 
 
 def test_default_target_matches_the_verdict() -> None:
@@ -238,7 +287,7 @@ async def test_no_checked_rewrite_is_an_error(run_rewrite) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", [None, "[]", '{"rewritten_text": ["a"]}', '{"rewritten_text": " "}'])
+@pytest.mark.parametrize("reply", [None, "[]", '{"text": ["a"]}', '{"text": " "}'])
 async def test_failed_first_generation_is_an_error(run_rewrite, reply) -> None:
     """Used to return 201 with the untouched original."""
     body, _ = await run_rewrite({"ORIGINAL": 0.9}, [reply], status=503)
@@ -318,8 +367,8 @@ async def test_language_reaches_every_check(client, auth_headers, monkeypatch) -
         payload = {"ai_probability": 90, "reason": ""}
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
-    async def fake_rewriter(settings, model, system_prompt, user_prompt):
-        reply = {"rewritten_text": "FIRST draft.", "changes": [], "preserved": ""}
+    async def fake_rewriter(settings, model, system_prompt, user_prompt, schema):
+        reply = {"notes": ["a fact"], "register": "", "text": "FIRST draft."}
         return {"choices": [{"message": {"content": json.dumps(reply)}}]}
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -359,7 +408,7 @@ async def test_rewriter_retries_connection_errors_but_not_timeouts(
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)  # tenacity back-off
     with pytest.raises(type(error)):
-        await rewriter_module._call_rewriter(cfg.get_settings(), "m", "s", "u")
+        await rewriter_module._call_rewriter(cfg.get_settings(), "m", "s", "u", {})
     assert calls["n"] == attempts
 
 
@@ -373,7 +422,7 @@ async def test_rewriter_request_suits_reasoning_models(monkeypatch) -> None:
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     settings = cfg.get_settings()
-    await rewriter_module._call_rewriter(settings, settings.llm_rewriter_model, "s", "u")
+    await rewriter_module._call_rewriter(settings, settings.llm_rewriter_model, "s", "u", {})
     assert sent["reasoning"] == {"effort": "low"}
     assert sent["max_tokens"] >= 8000
     assert "temperature" not in sent  # rejected or ignored by current Claude models

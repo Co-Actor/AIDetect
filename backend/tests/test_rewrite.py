@@ -91,14 +91,14 @@ async def test_rewrite_lowers_ai_probability(client, auth_headers, monkeypatch) 
             "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
         }
 
-    async def fake_rewriter_call(settings, model, system_prompt, user_prompt):
+    async def fake_rewriter_call(settings, model, system_prompt, user_prompt, schema):
         return {
             "choices": [{
                 "message": {
                     "content": json.dumps({
-                        "rewritten_text": _HUMAN_REWRITE,
-                        "changes": ["removed 'The reality is'", "broke parallel list"],
-                        "preserved": "thesis about React perf",
+                        "notes": ["React is fast, slowness comes from wiring"],
+                        "register": "casual, no emoji",
+                        "text": _HUMAN_REWRITE,
                     })
                 }
             }],
