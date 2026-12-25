@@ -47,7 +47,7 @@ Three signal layers. The LLM judge alone sets the score; the other two explain i
 
 - **Layer A — Statistical** (sync, ~5ms): burstiness, TTR, sentence-CV, formatting density.
 - **Layer B — Pattern matching** (sync, ~10ms): banned phrases, structural patterns, formatting habits. Driven by `backend/src/aidetect/rubric/v1/`.
-- **Layer C — LLM-as-judge** (async): asks "who wrote this text?" via OpenRouter (default `claude-sonnet-5-6`, low effort); per-sentence highlights use `claude-haiku-4-5`.
+- **Layer C — LLM-as-judge** (async): asks "who wrote this text?" via OpenRouter (default `claude-sonnet-5-6`, low effort); per-sentence highlights use `claude-haiku-5-5`.
 
 The judge prompt and its 0.5 cut-off were measured on the December 2026 benchmark, see `backend/data/ground_truth/benchmark_2026_12.parquet.meta.json`.
 

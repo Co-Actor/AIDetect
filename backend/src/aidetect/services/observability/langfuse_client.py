@@ -102,7 +102,7 @@ class NoopObserver:
         text_hash: str,
         mode: str,
         voice: str | None,
-        target_ai: float,
+        target_ai: float | None,
         max_iterations: int,
         api_key_label: str | None = None,
     ) -> _TraceLike:
@@ -188,7 +188,7 @@ class LangfuseObserver:
         text_hash: str,
         mode: str,
         voice: str | None,
-        target_ai: float,
+        target_ai: float | None,
         max_iterations: int,
         api_key_label: str | None = None,
     ) -> _TraceLike:

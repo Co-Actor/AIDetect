@@ -16,7 +16,7 @@ from aidetect.db.models import User
 from aidetect.db.session import get_engine
 from aidetect.services.cache import close_cache
 from aidetect.services.observability import flush_observer, get_observer
-from aidetect.services.signals.llm_judge import JudgeUnavailableError
+from aidetect.services.signals.llm_judge import JudgeUnavailableError, TextRefusedError
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,17 @@ async def _judge_unavailable(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "The check could not be completed. Please try again in a minute."},
+    )
+
+
+async def _text_refused(_request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Text refused: %s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={
+            "detail": "This text cannot be processed: the AI model blocks it under its own "
+            "safety rules. Trying again will not help."
+        },
     )
 
 
@@ -82,6 +93,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.add_exception_handler(JudgeUnavailableError, _judge_unavailable)
+    app.add_exception_handler(TextRefusedError, _text_refused)
     app.include_router(api_router, prefix="/v1")
     return app
 

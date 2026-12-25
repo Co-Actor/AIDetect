@@ -9,7 +9,11 @@ import pytest
 
 from aidetect.config import Settings
 from aidetect.services.signals import llm_judge as llm_judge_module
-from aidetect.services.signals.llm_judge import JudgeUnavailableError, compute_llm_judge
+from aidetect.services.signals.llm_judge import (
+    JudgeUnavailableError,
+    TextRefusedError,
+    compute_llm_judge,
+)
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -89,6 +93,26 @@ async def test_handles_http_error(monkeypatch) -> None:
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fast", "balanced"])
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"finish_reason": "content_filter", "message": {"content": None}},
+        {"finish_reason": "stop", "message": {"content": None, "refusal": "flagged"}},
+    ],
+)
+async def test_safety_refusal_is_told_apart_from_an_outage(monkeypatch, mode, choice) -> None:
+    async def fake_call(*_args, **_kwargs):
+        return {"choices": [choice]}
+
+    monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
+    with pytest.raises(TextRefusedError):
+        await compute_llm_judge(
+            _THREE_SENTENCES, mode=mode, settings=_settings(openrouter_api_key="k")
+        )
+
+
 _THREE_SENTENCES = (
     "One plain sentence here. Another plain sentence here. A third plain sentence here."
 )
@@ -135,12 +159,12 @@ async def test_unusable_holistic_reply_is_not_a_score(monkeypatch, mode, content
 
 @pytest.mark.asyncio
 async def test_sentences_are_highlights_and_do_not_move_the_score(monkeypatch) -> None:
-    models: dict[str, str] = {}
+    models: dict[str, tuple[str, str]] = {}
     sentences = {"sentences": [{"i": i, "score": 0.0, "reason": "cliche"} for i in (1, 2, 3)]}
 
     async def fake_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
         is_sentence = "SENTENCES" in user_prompt
-        models["sentence" if is_sentence else "holistic"] = model
+        models["sentence" if is_sentence else "holistic"] = (model, effort)
         return {
             **_reply(json.dumps(sentences) if is_sentence else _holistic(0.1)),
             "usage": {"prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700},
@@ -152,7 +176,10 @@ async def test_sentences_are_highlights_and_do_not_move_the_score(monkeypatch) -
     )
     assert sig.score == pytest.approx(0.1)
     assert [s.score for s in sig.sentence_scores or []] == [1.0, 1.0, 1.0]
-    assert models == {"holistic": "vendor/judge", "sentence": "vendor/sentences"}
+    # Each prompt was measured at its own effort; the sentence one is a coin toss at "low".
+    assert models == {
+        "holistic": ("vendor/judge", "low"), "sentence": ("vendor/sentences", "high")
+    }
     assert sig.model == "vendor/judge"
     assert sig.usage and sig.usage["total_tokens"] == 1400  # both calls are counted
 
@@ -176,6 +203,23 @@ async def test_sentence_judge_failure_falls_back_to_holistic(monkeypatch, senten
     assert sig.score == pytest.approx(0.2)
     assert sig.sentence_scores is None
     assert sig.error and sig.error.startswith("sentence:")
+
+
+@pytest.mark.asyncio
+async def test_slow_highlights_do_not_cost_the_score(monkeypatch) -> None:
+    async def fake_call(settings, model, system_prompt, user_prompt, schema, *, effort=None):
+        if "SENTENCES" in user_prompt:
+            await asyncio.sleep(30)
+        return _reply(_holistic(0.2))
+
+    monkeypatch.setattr(llm_judge_module, "_call_openrouter", fake_call)
+    monkeypatch.setattr(llm_judge_module, "_SENTENCE_DEADLINE_SEC", 0.05)
+    sig = await compute_llm_judge(
+        _THREE_SENTENCES, mode="balanced", settings=_settings(openrouter_api_key="k")
+    )
+    assert sig.score == pytest.approx(0.2)
+    assert sig.sentence_scores is None
+    assert sig.error == "sentence: timed out"
 
 
 @pytest.mark.asyncio
@@ -225,22 +269,11 @@ async def _no_sleep(_seconds: float) -> None:
 async def test_judge_request_limits(monkeypatch) -> None:
     sent = _patch_post(monkeypatch, "{}")
     settings = _settings(openrouter_api_key="k", llm_judge_timeout_sec=7.0)
-    await llm_judge_module._call_openrouter(settings, "m", "s", "u", {})
+    await llm_judge_module._call_openrouter(settings, "m", "s", "u", {}, effort="low")
     assert sent["max_tokens"] >= 4000
     assert sent["timeout"] == 7.0
-    assert sent["temperature"] == 0.0
-    assert "reasoning" not in sent
-
-
-@pytest.mark.asyncio
-async def test_effort_replaces_temperature(monkeypatch) -> None:
-    """Reasoning models reject a custom temperature; effort is their control."""
-    sent = _patch_post(monkeypatch, "{}")
-    await llm_judge_module._call_openrouter(
-        _settings(openrouter_api_key="k"), "m", "s", "u", {}, effort="low"
-    )
     assert sent["reasoning"] == {"effort": "low"}
-    assert "temperature" not in sent
+    assert "temperature" not in sent  # current models reject it
 
 
 @pytest.mark.asyncio

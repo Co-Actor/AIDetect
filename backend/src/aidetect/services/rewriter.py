@@ -47,13 +47,25 @@ from aidetect.schemas.rewrite import (
 )
 from aidetect.services.observability import get_observer
 from aidetect.services.orchestrator import Orchestrator
-from aidetect.services.signals.llm_judge import JudgeUnavailableError
+from aidetect.services.signals.llm_judge import (
+    JudgeUnavailableError,
+    TextRefusedError,
+    is_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
 _PROMPTS_PATH_TPL = Path(__file__).resolve().parents[1] / "rubric" / "{ver}" / "prompts.yaml"
 _REWRITE_TIMEOUT = 45.0
 _DEADLINE_SEC = 80.0  # whole rewrite, checks included; the UI gives up after 90 s
+_DEFAULT_TARGET = 0.49  # just under the 0.5 verdict cut-off
+# Russian AI texts score lower: from 0.27, while 74 texts by people stayed at 0.10 or less
+# (December 2026). The page offers a rewrite from the same 0.30.
+_DEFAULT_TARGET_RU = 0.29
+
+
+def _default_target(language: str | None) -> float:
+    return _DEFAULT_TARGET_RU if language == "ru" else _DEFAULT_TARGET
 
 
 def _load_rewrite_prompts(version: str) -> dict[str, Any]:
@@ -281,9 +293,12 @@ class Rewriter:
             )
         ]
         before_block = before_det.result
+        target = req.options.target_ai_probability
+        if target is None:
+            target = _default_target(before_det.request.language_detected)
 
         # Already good enough — no work needed.
-        if before_det.result.ai_probability <= req.options.target_ai_probability:
+        if before_det.result.ai_probability <= target:
             return RewriteResponse(
                 id=uuid.uuid4(),
                 created_at=datetime.now(UTC),
@@ -330,7 +345,7 @@ class Rewriter:
                     metadata={
                         "iteration": i,
                         "current_ai_probability": current_det.result.ai_probability,
-                        "target": req.options.target_ai_probability,
+                        "target": target,
                     },
                 )
             except Exception:
@@ -355,6 +370,12 @@ class Rewriter:
                 break
 
             try:
+                if is_refusal(raw):
+                    _end_gen(generation, output=None, level="ERROR",
+                             status_message="refused by the model")
+                    if best_det is None:
+                        raise TextRefusedError("refused by the rewriter model")
+                    break
                 content = raw["choices"][0]["message"]["content"]
                 parsed = _parse_content(content)
             except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
@@ -413,13 +434,13 @@ class Rewriter:
                 best_changes = list(all_changes)
                 best_preserved_note = preserved_note_out
 
-            if audit_det.result.ai_probability <= req.options.target_ai_probability:
+            if audit_det.result.ai_probability <= target:
                 break
 
         if best_det is None:
             raise RuntimeError("The rewrite could not be completed. Please try again in a minute.")
         after_block: DetectionResultBlock = best_det.result
-        target_reached = after_block.ai_probability <= req.options.target_ai_probability
+        target_reached = after_block.ai_probability <= target
 
         # Finalise the rewrite trace with before/after metrics. The Langfuse UI
         # surfaces this on the trace card so we can scan effectiveness across

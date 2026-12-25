@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     llm_judge_model_balanced: str = "anthropic/claude-sonnet-5-6"
     llm_judge_model_thorough: str = "anthropic/claude-sonnet-5-6"
     # Per-sentence scores only drive highlights, not the overall score.
-    llm_sentence_model: str = "anthropic/claude-haiku-4-5"
+    llm_sentence_model: str = "anthropic/claude-haiku-5-5"
     llm_judge_timeout_sec: float = 20.0
     # Rewriting uses its own model: the judge must stay on the model its prompt
     # and cut-off were measured with, the rewriter is free to change.
@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     agg_weight_llm_judge: float = 1.0
 
     rubric_version: str = "v1"
-    model_version: str = "aidetect-0.2.0"
+    model_version: str = "aidetect-0.2.1"
 
     cache_ttl_result: int = 7 * 24 * 3600
     cache_ttl_idempotency: int = 24 * 3600

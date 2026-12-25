@@ -9,12 +9,16 @@ import httpx
 import pytest
 
 from aidetect import config as cfg
-from aidetect.schemas.rewrite import RewriteOptions
 from aidetect.services import rewriter as rewriter_module
 from aidetect.services.aggregator import _verdict_for
 from aidetect.services.signals import llm_judge as llm_judge_module
 
 _ORIGINAL = "ORIGINAL text about how the team handles long releases."
+_ORIGINAL_RU = (
+    "ORIGINAL текст про то, как наша команда готовит большие релизы "
+    "и почему это занимает так много времени."
+)
+_REFUSED = "REFUSED"  # the rewriting model declines the text
 
 
 @pytest.fixture
@@ -29,6 +33,7 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
         drafts: list[str | None],
         status: int = 201,
         custom_voice_instructions: str | None = None,
+        text: str = _ORIGINAL,
         **options,
     ):
         async def fake_judge(settings, model, system_prompt, user_prompt, schema, *, effort=None):
@@ -47,6 +52,9 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
             draft = queue.pop(0)
             if draft == "HANG":
                 await asyncio.sleep(30)
+            if draft == _REFUSED:
+                message = {"content": None, "refusal": "flagged"}
+                return {"choices": [{"finish_reason": "content_filter", "message": message}]}
             content = draft
             if draft is not None and draft[0] not in "[{":  # a plain draft, not a raw reply
                 changes = [f"made {draft.split()[0]}"]
@@ -61,7 +69,7 @@ def run_rewrite(client, auth_headers, monkeypatch) -> Callable:
             "/v1/rewrite",
             headers=auth_headers,
             json={
-                "text": _ORIGINAL,
+                "text": text,
                 "mode": "fast",
                 "options": {"target_ai_probability": 0.0, **options},
                 "custom_voice_instructions": custom_voice_instructions,
@@ -130,9 +138,60 @@ def test_rewriter_writes_notes_before_the_text() -> None:
 
 def test_default_target_matches_the_verdict() -> None:
     """Reaching the default goal and being called human must mean the same thing."""
-    target = RewriteOptions().target_ai_probability
+    target = rewriter_module._default_target("en")
     assert _verdict_for(target) == "likely_human"
     assert _verdict_for(target + 0.01) == "uncertain"
+    russian = rewriter_module._default_target("ru")
+    assert _verdict_for(russian) == "human"
+    assert _verdict_for(russian + 0.01) == "likely_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "target", "rounds", "reached"),
+    [
+        (_ORIGINAL, None, 0, True),  # 0.40 is fine for English
+        (_ORIGINAL_RU, None, 2, True),  # Russian goes on until it is under 0.30
+        (_ORIGINAL_RU, 0.45, 0, True),  # an explicit goal wins over the language
+    ],
+)
+async def test_default_target_depends_on_the_language(
+    run_rewrite, text, target, rounds, reached
+) -> None:
+    body, seen = await run_rewrite(
+        {"ORIGINAL": 0.4, "FIRST": 0.35, "SECOND": 0.2},
+        ["FIRST draft of the post.", "SECOND draft of the post."],
+        text=text,
+        target_ai_probability=target,
+    )
+    assert len(seen["rewriter"]) == rounds
+    assert body["target_reached"] is reached
+
+
+@pytest.mark.asyncio
+async def test_unreached_russian_target_returns_the_best_rewrite(run_rewrite) -> None:
+    body, _ = await run_rewrite(
+        {"ORIGINAL": 0.8, "FIRST": 0.35, "SECOND": 0.42},
+        ["FIRST draft of the post.", "SECOND draft of the post."],
+        text=_ORIGINAL_RU,
+        target_ai_probability=None,
+    )
+    assert body["rewritten_text"].startswith("FIRST")
+    assert body["target_reached"] is False
+
+
+@pytest.mark.asyncio
+async def test_rewriter_refusal_does_not_ask_to_try_again(run_rewrite) -> None:
+    body, _ = await run_rewrite({"ORIGINAL": 0.9}, [_REFUSED], status=422)
+    assert "Trying again will not help" in body["detail"]
+
+
+@pytest.mark.asyncio
+async def test_refusal_in_a_later_round_keeps_the_checked_rewrite(run_rewrite) -> None:
+    body, _ = await run_rewrite(
+        {"ORIGINAL": 0.9, "FIRST": 0.8}, ["FIRST draft of the post.", _REFUSED]
+    )
+    assert body["rewritten_text"].startswith("FIRST")
 
 
 @pytest.mark.asyncio

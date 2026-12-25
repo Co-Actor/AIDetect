@@ -19,11 +19,13 @@ _INTERNAL = {"X-API-Key": "test-token-12345"}
 
 
 class _FakeJudge:
-    """Scores everything as human; raises 503 for the call kinds listed in `down`."""
+    """Scores everything as human; `down` kinds raise 503, `refuses` mimics a safety refusal."""
 
     def __init__(self) -> None:
         self.calls = 0
         self.down: set[str] = set()
+        self.refuses = False
+        self.human_likeness = [0.9, 0.9, 0.9]  # per sentence
 
     async def __call__(self, settings, model, system_prompt, user_prompt, schema, *, effort=None):
         self.calls += 1
@@ -33,9 +35,15 @@ class _FakeJudge:
             raise httpx.HTTPStatusError(
                 "down", request=request, response=httpx.Response(503, request=request)
             )
+        if self.refuses:
+            message = {"content": None, "refusal": "Cyber safeguards flagged this message."}
+            return {"choices": [{"finish_reason": "content_filter", "message": message}]}
         if kind == "sentence":
             payload: dict = {
-                "sentences": [{"i": i, "score": 0.9, "reason": "plain"} for i in (1, 2, 3)]
+                "sentences": [
+                    {"i": i, "score": score, "reason": "plain"}
+                    for i, score in enumerate(self.human_likeness, start=1)
+                ]
             }
         else:
             payload = {"ai_probability": 10, "reason": "reads human"}
@@ -57,6 +65,16 @@ async def _detect(client, headers, text: str = _LONG_TEXT, **body) -> dict:
     )
     assert resp.status_code == 201, resp.text
     return resp.json()
+
+
+@pytest.mark.asyncio
+async def test_only_clearly_ai_like_sentences_are_highlighted(client, auth_headers, judge) -> None:
+    judge.human_likeness = [0.45, 0.35, 0.1]
+    body = await _detect(client, auth_headers)
+    spans = [s for s in body["evidence"]["spans"] if s["type"] == "sentence_ai"]
+    assert [(_LONG_TEXT[s["start"]:s["end"]][:9], s["severity"]) for s in spans] == [
+        ("It cut th", "medium"), ("Nobody ha", "high"),
+    ]
 
 
 # ── Judge failures ──────────────────────────────────────────────────
@@ -97,6 +115,26 @@ async def test_judge_outage_refunds_the_trial(client, auth_headers, judge) -> No
     judge.down = {"holistic"}
     trial = await client.post(f"/v1/share/{token}/trial", json={"text": "Another text. " * 3})
     assert trial.status_code == 503
+    assert (await client.get(f"/v1/share/{token}")).json()["trial_used"] == 0
+
+
+@pytest.mark.asyncio
+async def test_refused_text_gets_its_own_message(client, auth_headers, judge) -> None:
+    """A retry gives the same answer, so the user must not be told to try again."""
+    share = await client.post(
+        "/v1/share", headers=auth_headers, json={"input_text": _LONG_TEXT, "mode": "balanced"}
+    )
+    token = share.json()["token"]
+    judge.refuses = True
+    text = "Another text. " * 3
+    replies = [
+        await client.post("/v1/detections", headers=auth_headers, json={"text": text}),
+        await client.post("/v1/rewrite", headers=auth_headers, json={"text": text}),
+        await client.post("/v1/share/detect-link", headers=_INTERNAL, json={"text": text}),
+        await client.post(f"/v1/share/{token}/trial", json={"text": text}),
+    ]
+    assert [r.status_code for r in replies] == [422] * 4
+    assert all("Trying again will not help" in r.json()["detail"] for r in replies)
     assert (await client.get(f"/v1/share/{token}")).json()["trial_used"] == 0
 
 

@@ -14,7 +14,7 @@ alone sets the score, the other two explain it.
 |---|---|---|---|
 | **A. Statistical** | burstiness, type-token ratio, sentence-CV, formatting density | ~5 ms (sync) | backend / `services/` |
 | **B. Pattern matching** | banned phrases, structural patterns, formatting habits | ~10 ms (sync) | `backend/src/aidetect/rubric/v1/` |
-| **C. LLM-as-judge** | direct "who wrote this" question via OpenRouter (default `claude-sonnet-5-6`, low effort); per-sentence highlights on `claude-haiku-4-5` | async | OpenRouter API |
+| **C. LLM-as-judge** | direct "who wrote this" question via OpenRouter (default `claude-sonnet-5-6`, low effort); per-sentence highlights on `claude-haiku-5-5` | async | OpenRouter API |
 
 The judge prompt and its 0.5 cut-off were measured on the December 2026 benchmark (`backend/data/ground_truth/benchmark_2026_12.parquet.meta.json`).
 

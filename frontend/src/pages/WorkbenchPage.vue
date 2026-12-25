@@ -101,7 +101,7 @@ async function handleShare() {
 const rewriteMode = ref<Mode>('balanced');
 const voice = ref<VoicePreset | null>(null);
 const customVoice = ref('');
-const targetAi = ref(0.49);
+const targetAi = ref<number | '' | null>(null); // empty: the server picks it by language
 const maxIterations = ref(2);
 
 const voiceOptions = [
@@ -120,7 +120,7 @@ async function handleRewrite() {
     rewriteMode.value,
     voice.value,
     customVoice.value.trim() || null,
-    targetAi.value,
+    targetAi.value === '' ? null : targetAi.value,
     maxIterations.value,
   );
 }
@@ -133,6 +133,12 @@ function useRewrittenAsInput() {
     rewriteStore.reset();
   }
 }
+// Russian AI texts score lower, so the rewrite is offered earlier (same line as the server goal).
+const offerRewrite = computed(() => {
+  const r = detectStore.result;
+  if (!r) return false;
+  return r.result.ai_probability >= (r.request.language_detected === 'ru' ? 0.3 : 0.5);
+});
 function jumpToRewriter() {
   activeTab.value = 'rewrite';
 }
@@ -356,7 +362,7 @@ watch(text, (next) => {
 
               <!-- Rewrite CTA (kept here because it needs jumpToRewriter) -->
               <q-btn
-                v-if="detectStore.result.result.ai_probability >= 0.5"
+                v-if="offerRewrite"
                 flat
                 no-caps
                 icon-right="arrow_forward"
@@ -432,6 +438,7 @@ watch(text, (next) => {
                       step="0.01"
                       min="0.05"
                       max="0.5"
+                      placeholder="auto"
                       outlined
                       dense
                     />

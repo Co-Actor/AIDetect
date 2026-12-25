@@ -147,13 +147,14 @@ class Orchestrator:
                         reason=f"{m.category}: {m.name}",
                     )
                 )
-        # Sentence-level spans: locate every flagged sentence (AI-likeness
-        # >= 0.35) in the original text and emit a span so the UI can paint
-        # a soft per-sentence background underneath any phrase highlights.
+        # Sentence-level spans: locate every flagged sentence in the original
+        # text and emit a span so the UI can paint a soft per-sentence
+        # background underneath any phrase highlights. At 0.6 the sentence
+        # prompt marked 70% of AI and 29% of human English sentences (Dec 2026).
         if llm_judge and llm_judge.sentence_scores:
             cursor = 0
             for s in llm_judge.sentence_scores:
-                if s.score < 0.35:
+                if s.score < 0.6:
                     continue
                 idx = text.find(s.text, cursor)
                 if idx < 0:
@@ -162,11 +163,7 @@ class Orchestrator:
                         continue
                 end = idx + len(s.text)
                 cursor = end
-                severity: str = (
-                    "high" if s.score >= 0.7
-                    else "medium" if s.score >= 0.5
-                    else "low"
-                )
+                severity = "high" if s.score >= 0.7 else "medium"
                 spans.append(
                     EvidenceSpan(
                         start=idx,

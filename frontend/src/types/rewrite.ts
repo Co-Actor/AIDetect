@@ -12,7 +12,7 @@ export interface RewriteOptions {
   voice?: VoicePreset | null;
   preserve?: string[];
   max_iterations?: number;
-  target_ai_probability?: number;
+  target_ai_probability?: number | null; // null: the server picks it by language
 }
 
 export interface RewriteRequest {

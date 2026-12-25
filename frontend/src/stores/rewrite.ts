@@ -14,7 +14,7 @@ export const useRewriteStore = defineStore('rewrite', () => {
     mode: Mode,
     voice: VoicePreset | null,
     customInstructions: string | null,
-    targetAi: number,
+    targetAi: number | null,
     maxIterations: number,
   ): Promise<void> {
     loading.value = true;

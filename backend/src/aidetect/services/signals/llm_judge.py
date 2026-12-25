@@ -33,10 +33,30 @@ _MAX_SENTENCES = 25
 _MIN_SENT_CHARS = 12
 _MAX_OUTPUT_TOKENS = 4000  # reasoning models also spend this on thinking; 1500 cut the JSON
 _JUDGE_EFFORT = "low"  # the level the judge prompt was measured at
+# Highlights need "high": at "low" the same prompt cannot tell the two apart (December 2026).
+_SENTENCE_EFFORT = "high"
+_SENTENCE_DEADLINE_SEC = 20.0  # inside _DEADLINE_SEC: slow highlights must not cost the score
+_REFUSED = "refused by the model"
 
 
 class JudgeUnavailableError(Exception):
     """The holistic judge gave no usable answer, so there is no score to report."""
+
+
+class TextRefusedError(JudgeUnavailableError):
+    """The model's safety rules block this text; a retry gives the same answer."""
+
+
+def is_refusal(raw: dict[str, Any]) -> bool:
+    """OpenRouter reports a safety refusal as HTTP 200 without any content."""
+    choice = raw["choices"][0]
+    return choice.get("finish_reason") == "content_filter" or bool(
+        choice["message"].get("refusal")
+    )
+
+
+def _judge_error(error: str) -> JudgeUnavailableError:
+    return TextRefusedError(error) if error == _REFUSED else JudgeUnavailableError(error)
 
 
 @lru_cache(maxsize=4)
@@ -98,7 +118,7 @@ async def _call_openrouter(
     user_prompt: str,
     schema: dict[str, Any],
     *,
-    effort: str | None = None,
+    effort: str,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
@@ -108,12 +128,9 @@ async def _call_openrouter(
             {"role": "user", "content": user_prompt},
         ],
         "response_format": {"type": "json_schema", "json_schema": schema},
+        # Current models reject a custom temperature; effort is their control.
+        "reasoning": {"effort": effort},
     }
-    # Current reasoning models reject a custom temperature; effort is their control.
-    if effort is None:
-        body["temperature"] = 0.0
-    else:
-        body["reasoning"] = {"effort": effort}
     headers = {
         "Authorization": f"Bearer {settings.openrouter_api_key}",
         "Content-Type": "application/json",
@@ -281,6 +298,9 @@ async def _run_holistic(
                         status_message=exc.__class__.__name__)
         return _NEUTRAL_SCORE, None, f"network: {exc.__class__.__name__}", None
     try:
+        if is_refusal(raw):
+            _end_generation(generation, output=None, level="ERROR", status_message=_REFUSED)
+            return _NEUTRAL_SCORE, None, _REFUSED, None
         content = raw["choices"][0]["message"]["content"]
         parsed = _parse_content(content)
     except (KeyError, IndexError, json.JSONDecodeError, TypeError, AttributeError) as exc:
@@ -382,7 +402,13 @@ async def _run_sentence(
             generation = None
 
     try:
-        raw = await _call_openrouter(settings, model, system_prompt, user_prompt, schema)
+        async with asyncio.timeout(_SENTENCE_DEADLINE_SEC):
+            raw = await _call_openrouter(
+                settings, model, system_prompt, user_prompt, schema, effort=_SENTENCE_EFFORT
+            )
+    except TimeoutError:
+        _end_generation(generation, output=None, level="ERROR", status_message="timed out")
+        return None, None, "sentence: timed out", None
     except httpx.HTTPStatusError as exc:
         logger.warning(
             "[llm_judge:sent] HTTP %s: %s", exc.response.status_code, exc.response.text[:300]
@@ -441,7 +467,7 @@ async def compute_llm_judge(
         except TimeoutError as exc:
             raise JudgeUnavailableError("timed out") from exc
         if error:
-            raise JudgeUnavailableError(error)
+            raise _judge_error(error)
         return LLMJudgeSignal(
             score=round(ai_score, 4),
             model=model,
@@ -461,7 +487,7 @@ async def compute_llm_judge(
     ai_score, summary, h_error, h_usage = holistic_result
     sentence_scores, aggregate, s_error, s_usage = sentence_result
     if h_error:
-        raise JudgeUnavailableError(h_error)
+        raise _judge_error(h_error)
 
     combined_usage: dict[str, int] | None = None
     for u in (h_usage, s_usage):
