@@ -3,8 +3,9 @@
 Pipeline:
   1. Run /v1/detections logic to score the input (Layer A + B + C).
   2. If already below target — return as-is.
-  3. One call takes bare notes from the text, a second one writes from the notes
-     alone. Code, commands and links travel as placeholders.
+  3. The hook (first paragraph) is set aside and never changes. One call takes bare
+     notes from the rest, a second one writes from the notes alone. Code, commands
+     and links travel as placeholders.
   4. Check in code that nothing was lost, then re-run detection on the new text.
   5. If still above target and we have iterations left → reword or remove only the
      sentences that stand out, then repeat step 4.
@@ -53,6 +54,7 @@ from aidetect.services.rewrite_text import (
     locate,
     protect,
     restore,
+    split_hook,
 )
 from aidetect.services.signals.llm_judge import (
     JudgeUnavailableError,
@@ -240,14 +242,21 @@ def _guidance(req: RewriteRequest, voices: dict[str, str]) -> str:
     return "".join(f"{part}\n\n" for part in parts)
 
 
-def _sentences_to_fix(text: str, det: DetectionResponse) -> list[tuple[Sentence, str | None]]:
-    """The flagged sentences with reasons, at least three; all of them without highlights."""
+def _sentences_to_fix(
+    text: str, det: DetectionResponse, hook: str
+) -> list[tuple[Sentence, str | None]]:
+    """The flagged sentences with reasons, at least three; all of them without highlights.
+
+    Sentences of the hook are never offered.
+    """
     judge = det.signals.llm_judge if det.signals else None
     scores = (judge and judge.sentence_scores) or []
     if not scores:  # fast mode, or the highlights failed
-        return [(s, None) for s in locate(text, _select_sentences(_split_sentences(text)))]
+        found = locate(text, _select_sentences(_split_sentences(text)))
+        return [(s, None) for s in found if s.start >= len(hook)]
     by_index = {s.index: s for s in scores}
-    found = sorted(locate(text, [s.text for s in scores]), key=lambda s: -by_index[s.index].score)
+    found = [s for s in locate(text, [s.text for s in scores]) if s.start >= len(hook)]
+    found.sort(key=lambda s: -by_index[s.index].score)
     flagged = sum(by_index[s.index].score >= SENTENCE_FLAG_CUTOFF for s in found)
     chosen = sorted(found[: max(flagged, _MIN_FIXES)], key=lambda s: s.start)
     return [(s, by_index[s.index].reason) for s in chosen]
@@ -316,16 +325,19 @@ class _Run:
         _end_gen(generation, output=parsed, usage=usage or None)
         return parsed
 
-    async def write_from_notes(self, source: str, facts: Facts, keep: str, guidance: str) -> str:
-        """Two calls, so that the one that writes cannot copy the source."""
-        text, saved = protect(source)
+    async def write_from_notes(
+        self, hook: str, rest: str, facts: Facts, keep: str, guidance: str
+    ) -> str:
+        """The new text after the hook: two calls, so that the writing one cannot copy it."""
+        text, saved = protect(rest)
+        opening = f"=== OPENING PARAGRAPH ===\n{hook}\n=== END ===\n\n" if hook else ""
         inline = {content for _, content in saved}  # already listed as placeholders
         listed = [fact for fact in facts.listed if fact not in inline]
         must = "; ".join([*(token for token, _ in saved), *listed]) or "nothing special"
         reply = await self.ask(
             "notes",
             f"Keep: {keep}\nMust be in the notes, each with what it refers to: {must}\n\n"
-            f"=== POST ===\n{text}\n=== END ===",
+            f"{opening}=== POST ===\n{text}\n=== END ===",
             _NOTES_SCHEMA,
         )
         notes = [n for n in reply.get("notes") or [] if isinstance(n, str) and n.strip()]
@@ -336,18 +348,23 @@ class _Run:
             "write",
             f"{guidance}How the author writes: {reply.get('register') or 'not given'}\n"
             f"Length: about {max(20, round(len(text.split()) * _LENGTH_RATIO))} words, "
-            f"shorter is fine.\n\n=== NOTES ===\n{lines}\n=== END ===",
+            f"shorter is fine.\n\n{opening}=== NOTES ===\n{lines}\n=== END ===",
             _POST_SCHEMA,
         )
         written = reply.get("text")
         if not isinstance(written, str) or not written.strip():
             raise _StepFailedError("write: empty")
-        return restore(written, saved)
+        written = written.strip()
+        return restore(written.removeprefix(hook) or written, saved)
 
-    async def fix_sentences(self, draft: _Draft, guidance: str) -> tuple[str, list[str]]:
+    async def fix_sentences(
+        self, draft: _Draft, hook: str, guidance: str
+    ) -> tuple[str, list[str]]:
         """Reword or remove only the sentences that stand out; returns the text and changes."""
         judge = draft.detection.signals.llm_judge if draft.detection.signals else None
-        todo = _sentences_to_fix(draft.text, draft.detection)
+        todo = _sentences_to_fix(draft.text, draft.detection, hook)
+        if not todo:
+            raise _StepFailedError("fix: nothing to change outside the hook")
         listed = "\n".join(
             f"{s.index}. {s.text}" + (f"\n   reason: {reason}" if reason else "")
             for s, reason in todo
@@ -449,19 +466,27 @@ class Rewriter:
             )
 
         run = _Run(self.settings, prompts, trace, deadline)
-        facts = find_facts(req.text, before_det.request.language_detected)
+        language = before_det.request.language_detected
+        facts = find_facts(req.text, language)
+        hook, gap, rest = split_hook(req.text)
         best: _Draft | None = None
         current: _Draft | None = None
 
         for i in range(1, req.options.max_iterations + 1):
             try:
                 if current is None:
-                    text = await run.write_from_notes(
-                        req.text, facts, ", ".join(req.options.preserve), guidance
+                    text = hook + gap + await run.write_from_notes(
+                        hook,
+                        rest,
+                        find_facts(rest, language),
+                        ", ".join(req.options.preserve),
+                        guidance,
                     )
                     changes = ["Rewritten from notes, with its own order and sentences"]
+                    if hook:
+                        changes.append("The opening is unchanged")
                 else:
-                    text, fixes = await run.fix_sentences(current, guidance)
+                    text, fixes = await run.fix_sentences(current, hook, guidance)
                     changes = [*current.changes, *fixes]
                 losses = find_losses(facts, req.text, text)
                 if losses.broken:  # never hand out a text with damaged code or links

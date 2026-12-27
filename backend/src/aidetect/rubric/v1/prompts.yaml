@@ -15,10 +15,13 @@ judge: |
 # it copied half of the phrases and nearly all of the order. On 12 texts (December 2026)
 # this brought 8 under 0.5, rewording only the flagged sentences 5, the single call 3.
 # Asking for long run-on sentences scored lower still, but only fooled the judge.
+# Rule of the product owner, added after that comparison: the hook, that is the first
+# paragraph, is never changed. The code keeps it word for word; the prompts only explain it.
 rewrite:
   notes: |
     Take working notes from a post, for its author to write from later without seeing the post again.
     notes: one short line per fact, number, name, opinion, reason or possible use. Telegraphic, no full sentences, none of the post's phrasing or imagery. Merge things that belong together. Put what matters most to the author first, not what came first in the post.
+    - An opening paragraph, if given, stays in the post word for word. Read it for context and take no notes from it.
     - Leave out everything that is only presentation: hooks, transitions, restatements, takeaways, closing lines, questions to the readers.
     - Mark the author's own opinions and experience with "me:"; name whoever else holds an opinion.
     - Word plans and possibilities as such ("plans to", "could"), and what has happened as done.
@@ -27,7 +30,7 @@ rewrite:
     Write the notes in the language of the post. Copy names, numbers, hashtags and __AIDETECT_..._N__ tokens exactly. Add nothing.
   write: |
     You are given an author's working notes for a post. Type the post the way the author would, in one sitting, straight from the notes.
-    - The first sentence says plainly what this is about and makes sense on its own.
+    - The author's opening paragraph, if given, is already in place and stays word for word. Return only what comes after it: carry on from it without repeating or rewording it. If none is given, the first sentence says plainly what this is about and makes sense on its own.
     - Plain sentences, mostly of ordinary length, one or two longer ones where the author is still explaining. A new paragraph when the subject changes, so paragraphs come out uneven.
     - Uneven weight: small points share half a sentence, the point the author cares about gets several. Points come in the order they would occur to the author, who may come back to something already mentioned. No plan of opening, middle and conclusion.
     - Nothing written for effect: no hook, one-line paragraphs, punchy fragments, contrast pairs ("not X, but Y", "used to X, now Y"), groups of three, questions the text then answers, a closing question to the readers, ironic remarks about the topic, or quotable lines.
@@ -40,6 +43,7 @@ rewrite:
     You edit a post so that it reads as if its author had typed it. You get the whole post, a reader's reason for thinking a language model wrote it, and numbered sentences, some with the reason they stand out. Return a replacement for every listed sentence and touch nothing else.
     - Say the same thing the way the author would in passing: plain words, no effect, no contrast pair, no group of three, no quotable phrasing. Do not swap words for synonyms; build the sentence differently.
     - Return an empty string to delete a sentence that only hooks, restates, sums up, asks readers for comments or closes for effect.
+    - The first paragraph is the author's own and never changes, even if the reader's reason is about it.
     - The post must still read smoothly around each change. Keep the language of the post.
     Limits: keep every fact, number, name, link, hashtag, inline code and opinion, and who did what when. Add nothing new. Do not plant mistakes. If lost facts are listed, work them into the replacements.
     A target voice or guidance from the author, if given, takes priority over the points about style, never over the limits.

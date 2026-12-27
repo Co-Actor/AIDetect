@@ -138,6 +138,39 @@ async def test_voice_and_author_guidance_reach_the_rewriter(run_rewrite) -> None
     assert "I never use exclamation marks." in seen["prompts"][0]
 
 
+_HOOK = "ORIGINAL hook, isn't it? 🤔"
+
+
+@pytest.mark.asyncio
+async def test_the_hook_is_never_changed(run_rewrite) -> None:
+    """Neither the writing call nor the fixing call may touch the first paragraph."""
+    body, seen = await run_rewrite(
+        {"SECOND": 0.1, "FIRST": 0.8, "ORIGINAL": 0.9},
+        [
+            "FIRST draft of the rest.",
+            '{"edits": [{"i": 1, "text": "Another hook."}, {"i": 2, "text": "SECOND draft."}]}',
+        ],
+        text=f"{_HOOK}\n\nThe rest of the post with 2024 in it.",
+    )
+    write, fix = seen["prompts"]
+    assert _HOOK in seen["notes"][0] and _HOOK in write
+    assert "The rest of the post" not in write
+    assert "ORIGINAL" not in fix.split("SENTENCES TO REPLACE:")[1]
+    assert body["rewritten_text"] == f"{_HOOK}\n\nSECOND draft."
+    assert "The opening is unchanged" in body["changes"]
+
+
+@pytest.mark.asyncio
+async def test_a_hook_repeated_by_the_model_is_not_doubled(run_rewrite) -> None:
+    body, _ = await run_rewrite(
+        {"FIRST": 0.1, "ORIGINAL": 0.9},
+        [f"{_HOOK}\n\nFIRST draft of the rest."],
+        text=f"{_HOOK}\n\nThe rest of the post.",
+        max_iterations=1,
+    )
+    assert body["rewritten_text"] == f"{_HOOK}\n\nFIRST draft of the rest."
+
+
 @pytest.mark.asyncio
 async def test_inline_code_is_asked_for_once(run_rewrite) -> None:
     """Listed both as a placeholder and by name, it came back twice: `this` (`this`)."""

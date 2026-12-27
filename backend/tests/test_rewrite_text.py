@@ -10,6 +10,7 @@ from aidetect.services.rewrite_text import (
     locate,
     protect,
     restore,
+    split_hook,
 )
 
 _POST = """Our API is ready. 🚀
@@ -101,3 +102,22 @@ def test_an_emoji_is_not_doubled() -> None:
 def test_sentences_inside_code_are_never_offered() -> None:
     parts = ["Our API is ready.", "two.", "Done."]
     assert [s.text for s in locate(_POST, parts)] == ["Our API is ready.", "Done."]
+
+
+@pytest.mark.parametrize(
+    ("text", "hook"),
+    [
+        ("What if? 🤔\n\nSecond part.\n\nThird part.", "What if? 🤔"),
+        ("Line one,\nline two.\n\nThe rest.", "Line one,\nline two."),
+        ("First line\nSecond line\nThird line", "First line"),
+        ("# Title\n\nThe hook itself.\n\nThe rest.", "# Title\n\nThe hook itself."),
+        ("One paragraph starts here. It goes on. #tag", "One paragraph starts here."),
+        ("One paragraph starts here. It goes on.\n\n#tag #more", "One paragraph starts here."),
+        ("```\na = 1\n\nb = 2\n```\n\nThe rest.", "```\na = 1\n\nb = 2\n```"),
+        ("Only one sentence here.", ""),
+    ],
+)
+def test_the_hook_is_the_first_paragraph(text, hook) -> None:
+    found, gap, rest = split_hook(f"\n{text}\n")
+    assert found == hook
+    assert found + gap + rest == text

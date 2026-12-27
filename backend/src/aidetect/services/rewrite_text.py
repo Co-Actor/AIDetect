@@ -52,6 +52,26 @@ def restore(text: str, saved: list[tuple[str, str]]) -> str:
     return text
 
 
+def split_hook(text: str) -> tuple[str, str, str]:
+    """The first paragraph, the gap after it, and the rest, which is all a rewrite may change.
+
+    A text in one paragraph keeps its first sentence. A single sentence has no hook,
+    otherwise there would be nothing left to rewrite.
+    """
+    text = text.strip()
+    fences = [m.span() for m in _FENCED_RE.finditer(text)]
+    for gap, min_words in ((r"\n[ \t]*\n\s*", 1), (r"\n\s*", 1), (r"(?<=[.!?…])\s+", 3)):
+        for m in re.finditer(gap, text):
+            hook, rest = text[: m.start()], text[m.end() :]
+            if any(a < m.start() < b for a, b in fences) or len(hook.split()) < min_words:
+                continue
+            if re.fullmatch(r"#{1,6} .*", hook):  # a Markdown title, the hook comes after it
+                continue
+            if re.search(r"\w", _HASHTAG_RE.sub("", _URL_RE.sub("", rest))):
+                return hook, m.group(0), rest
+    return "", "", text
+
+
 @dataclass
 class Facts:
     """What the source contains that a rewrite may not lose."""
